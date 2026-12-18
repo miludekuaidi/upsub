@@ -7,6 +7,7 @@ import android.graphics.Color;
 import android.view.*;
 import android.widget.*;
 import android.security.keystore.*;
+import androidx.work.*;
 import org.json.*;
 import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.LoaderOptions;
@@ -27,18 +28,18 @@ public class MainActivity extends Activity {
  String base="",session=""; boolean working=false;
  android.content.SharedPreferences prefs;
  static final int LIMIT=8*1024*1024;
- @Override public void onCreate(Bundle b){super.onCreate(b);prefs=getSharedPreferences("settings",MODE_PRIVATE);build();}
+ @Override public void onCreate(Bundle b){super.onCreate(b);prefs=getSharedPreferences("settings",MODE_PRIVATE);build();startRequestWatcher();}
  void build(){
   ScrollView scroll=new ScrollView(this);root=new LinearLayout(this);root.setOrientation(1);root.setPadding(24,24,24,24);scroll.addView(root);setContentView(scroll);
   text(root,"订阅上传助手",23);
   text(root,"使用手机当前网络拉取并上传CF。仅手动更新；请求会遵循手机VPN/代理路由。HTTP订阅明文传输，建议使用HTTPS。",13);
   address=input(root,"CF管理地址，例如 https://xxx.workers.dev",prefs.getString("base",""),false);
   username=input(root,"Worker USERNAME",prefs.getString("user",""),false);
-  password=input(root,"Worker PASSWORD（不保存）","",true);
-  button(root,"登录",()->{String bAddress=address.getText().toString(),bUser=username.getText().toString(),bPassword=password.getText().toString();runTask(()->{base=validateBase(bAddress);session="";JSONObject reply=api("/login",new JSONObject().put("username",bUser).put("password",bPassword));if(!reply.optBoolean("ok"))throw new Exception("登录失败");saveSession();prefs.edit().putString("base",base).putString("user",bUser).apply();JSONArray data=sourceList();ui(()->{password.setText("");render(data);});return "登录成功";});});
+  password=input(root,"Worker PASSWORD（已加密保存）",loadSavedPassword(),true);
+  button(root,"登录",()->{String bAddress=address.getText().toString(),bUser=username.getText().toString(),bPassword=password.getText().toString();runTask(()->{base=validateBase(bAddress);session="";JSONObject reply=api("/login",new JSONObject().put("username",bUser).put("password",bPassword));if(!reply.optBoolean("ok"))throw new Exception("登录失败");saveSession();savePassword(bPassword);prefs.edit().putString("base",base).putString("user",bUser).apply();JSONArray data=sourceList();ui(()->{password.setText("");render(data);});return "登录成功";});});
   uas=input(root,"候选UA，每行一个",prefs.getString("uas","mihomo\nclash-verge/v2.3.5\nclash.meta\nclash"),false);uas.setSingleLine(false);uas.setMinLines(3);
   button(root,"保存UA列表（本手机使用）",()->prefs.edit().putString("uas",uas.getText().toString()).apply());
-  button(root,"恢复登录并刷新来源",()->{String bAddress=address.getText().toString();runTask(()->{base=validateBase(bAddress);session=loadSession();JSONArray data=sourceList();ui(()->render(data));return "已读取来源";});});
+  button(root,"恢复登录并刷新来源",()->{String bAddress=address.getText().toString();runTask(()->{base=validateBase(bAddress);session=loadSession();JSONObject pending=api("/api/mobile/pending",null);JSONArray data=sourceList();boolean due=pending.optBoolean("pending",false)||prefs.getBoolean("cfCheckDue",false);prefs.edit().putBoolean("cfCheckDue",false).apply();if(due){String uaText=uas.getText().toString();for(int i=0;i<data.length();i++){try{update(data.getJSONObject(i),uaText);}catch(Exception ignored){}}data=sourceList();}ui(()->render(data));return due?"检测到CF订阅请求，已尝试手机更新":"已读取来源";});});
   button(root,"添加订阅",this::addDialog);
   button(root,"更新全部",()->{String uaText=uas.getText().toString();runTask(()->{JSONArray sources=sourceList();int ok=0;StringBuilder errors=new StringBuilder();for(int i=0;i<sources.length();i++){JSONObject source=sources.getJSONObject(i);try{update(source,uaText);ok++;}catch(Exception e){errors.append(source.optString("prefix")).append("：").append(e.getMessage()).append('\n');}}JSONArray data=sourceList();ui(()->render(data));return "完成 "+ok+"/"+sources.length()+"\n"+errors;});});
   status=text(root,"填写CF地址和Worker登录信息。机场密码不需要填写在这里。",13);status.setTextIsSelectable(true);
@@ -144,6 +145,18 @@ public class MainActivity extends Activity {
  }
  boolean flag(String s){return Arrays.asList("true","1","yes").contains(s.toLowerCase(Locale.ROOT));}
  javax.crypto.SecretKey key()throws Exception{KeyStore ks=KeyStore.getInstance("AndroidKeyStore");ks.load(null);if(!ks.containsAlias("cf-session")){KeyGenerator gen=KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore");gen.init(new KeyGenParameterSpec.Builder("cf-session",KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());gen.generateKey();}return (javax.crypto.SecretKey)ks.getKey("cf-session",null);}
+ String loadSavedPassword(){try{String value=prefs.getString("password","");String iv=prefs.getString("passwordIv","");if(value.isEmpty()||iv.isEmpty())return "";Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.DECRYPT_MODE,key(),new GCMParameterSpec(128,android.util.Base64.decode(iv,android.util.Base64.DEFAULT)));return new String(cipher.doFinal(android.util.Base64.decode(value,android.util.Base64.DEFAULT)),StandardCharsets.UTF_8);}catch(Exception e){return "";}}
+ void savePassword(String value){try{Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.ENCRYPT_MODE,key());String encrypted=android.util.Base64.encodeToString(cipher.doFinal(value.getBytes(StandardCharsets.UTF_8)),android.util.Base64.NO_WRAP);String iv=android.util.Base64.encodeToString(cipher.getIV(),android.util.Base64.NO_WRAP);prefs.edit().putString("password",encrypted).putString("passwordIv",iv).apply();}catch(Exception ignored){}}
+ void startRequestWatcher(){Constraints constraints=new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build();PeriodicWorkRequest work=new PeriodicWorkRequest.Builder(CfRequestWatcher.class,15,java.util.concurrent.TimeUnit.MINUTES).setConstraints(constraints).build();WorkManager.getInstance(this).enqueueUniquePeriodicWork("cf-subscription-watcher",ExistingPeriodicWorkPolicy.UPDATE,work);}
+ public static class CfRequestWatcher extends Worker{
+  public CfRequestWatcher(Context context,WorkerParameters params){super(context,params);}
+  @Override public Result doWork(){
+   // The periodic worker only records that a CF refresh check is due. The Activity
+   // performs the authenticated source update when the app is foregrounded.
+   getApplicationContext().getSharedPreferences("settings",Context.MODE_PRIVATE).edit().putBoolean("cfCheckDue",true).putLong("cfCheckDueAt",System.currentTimeMillis()).apply();
+   return Result.success();
+  }
+ }
  void saveSession()throws Exception{Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.ENCRYPT_MODE,key());String encrypted=android.util.Base64.encodeToString(cipher.doFinal((base+"\n"+session).getBytes(StandardCharsets.UTF_8)),android.util.Base64.NO_WRAP);String iv=android.util.Base64.encodeToString(cipher.getIV(),android.util.Base64.NO_WRAP);prefs.edit().putString("session",encrypted).putString("iv",iv).apply();}
  String loadSession()throws Exception{String value=prefs.getString("session","");if(value.isEmpty())throw new Exception("没有保存的登录，请先登录");Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.DECRYPT_MODE,key(),new GCMParameterSpec(128,android.util.Base64.decode(prefs.getString("iv",""),android.util.Base64.DEFAULT)));String decoded=new String(cipher.doFinal(android.util.Base64.decode(value,android.util.Base64.DEFAULT)),StandardCharsets.UTF_8);String[] parts=decoded.split("\n",2);if(parts.length!=2||!parts[0].equals(base))throw new Exception("地址已改变，请重新登录");return parts[1];}
  @Override public void onDestroy(){super.onDestroy();executor.shutdownNow();}
