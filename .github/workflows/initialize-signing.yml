@@ -1,0 +1,88 @@
+name: Initialize Android Signing
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: '输入 INITIALIZE_SIGNING 以确认只初始化一次'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  KEY_ALIAS_DEFAULT: subscription-uploader
+
+jobs:
+  initialize:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify confirmation
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ inputs.confirm }}" != "INITIALIZE_SIGNING" ]]; then
+            echo "确认文本错误，初始化已停止。"
+            exit 1
+          fi
+
+      - name: Check required bootstrap token
+        shell: bash
+        env:
+          BOOTSTRAP_TOKEN: ${{ secrets.SIGNING_BOOTSTRAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$BOOTSTRAP_TOKEN" || {
+            echo "缺少 SIGNING_BOOTSTRAP_TOKEN。"
+            exit 1
+          }
+
+      - name: Refuse to overwrite existing signing secrets
+        shell: bash
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$KEYSTORE" || -n "$STORE_PASSWORD" || -n "$KEY_ALIAS" || -n "$KEY_PASSWORD" ]]; then
+            echo "签名 Secrets 已存在。为避免更换签名，本次初始化已拒绝。"
+            exit 1
+          fi
+
+      - name: Generate and save signing key
+        shell: bash
+        env:
+          BOOTSTRAP_TOKEN: ${{ secrets.SIGNING_BOOTSTRAP_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="$RUNNER_TEMP/signing-bootstrap"
+          mkdir -p "$WORK_DIR"
+          KEYSTORE="$WORK_DIR/subscription-uploader.keystore"
+          STORE_PASSWORD="$(openssl rand -hex 32)"
+          KEY_PASSWORD="$(openssl rand -hex 32)"
+          KEY_ALIAS="$KEY_ALIAS_DEFAULT"
+
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE" \
+            -storepass "$STORE_PASSWORD" \
+            -keypass "$KEY_PASSWORD" \
+            -alias "$KEY_ALIAS" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Subscription Uploader, OU=Android, O=Subscription Uploader, C=US" \
+            -noprompt
+
+          base64 -w 0 "$KEYSTORE" > "$WORK_DIR/keystore.base64"
+
+          printf '%s' "$BOOTSTRAP_TOKEN" | gh auth login --with-token
+          gh secret set ANDROID_KEYSTORE_BASE64 --repo "$GH_REPO" < "$WORK_DIR/keystore.base64"
+          printf '%s' "$STORE_PASSWORD" | gh secret set ANDROID_KEYSTORE_PASSWORD --repo "$GH_REPO"
+          printf '%s' "$KEY_ALIAS" | gh secret set ANDROID_KEY_ALIAS --repo "$GH_REPO"
+          printf '%s' "$KEY_PASSWORD" | gh secret set ANDROID_KEY_PASSWORD --repo "$GH_REPO"
+
+          echo "固定签名 Secrets 已创建。请立即删除 SIGNING_BOOTSTRAP_TOKEN，并撤销对应 PAT。"
