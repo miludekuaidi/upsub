@@ -65,15 +65,36 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "APK_NAME=${APP_NAME}-${VERSION}-arm64-v8a.apk" >> "$GITHUB_ENV"
 
-      - name: Build installable APK
-        run: gradle :app:assembleDebug
+      - name: Decode signing keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          test -n "$ANDROID_KEYSTORE_BASE64" || { echo "Missing ANDROID_KEYSTORE_BASE64 secret"; exit 1; }
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/subscription-uploader.keystore"
+          test -s "$RUNNER_TEMP/subscription-uploader.keystore"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/subscription-uploader.keystore" >> "$GITHUB_ENV"
+
+      - name: Build signed release APK
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$ANDROID_KEYSTORE_PASSWORD" || { echo "Missing ANDROID_KEYSTORE_PASSWORD secret"; exit 1; }
+          test -n "$ANDROID_KEY_ALIAS" || { echo "Missing ANDROID_KEY_ALIAS secret"; exit 1; }
+          test -n "$ANDROID_KEY_PASSWORD" || { echo "Missing ANDROID_KEY_PASSWORD secret"; exit 1; }
+          gradle :app:assembleRelease -PversionName="${{ steps.meta.outputs.version }}"
 
       - name: Rename APK
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          cp app/build/outputs/apk/debug/app-debug.apk "artifacts/${APK_NAME}"
+          cp app/build/outputs/apk/release/app-release.apk "artifacts/${APK_NAME}"
           test -s "artifacts/${APK_NAME}"
           ls -lh "artifacts/${APK_NAME}"
 
