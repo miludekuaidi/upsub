@@ -1,0 +1,119 @@
+package app.subuploader;
+
+import android.app.*;
+import android.os.*;
+import android.content.*;
+import android.graphics.Color;
+import android.view.*;
+import android.widget.*;
+import android.security.keystore.*;
+import org.json.*;
+import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.LoaderOptions;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
+import java.net.*;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import javax.crypto.*;
+import javax.crypto.spec.GCMParameterSpec;
+import java.util.*;
+import java.util.concurrent.*;
+
+public class MainActivity extends Activity {
+ final ExecutorService executor=Executors.newSingleThreadExecutor();
+ LinearLayout root,list; EditText address,username,password,uas; TextView status;
+ String base="",session=""; boolean working=false;
+ android.content.SharedPreferences prefs;
+ static final int LIMIT=8*1024*1024;
+ @Override public void onCreate(Bundle b){super.onCreate(b);prefs=getSharedPreferences("settings",MODE_PRIVATE);build();}
+ void build(){
+  ScrollView scroll=new ScrollView(this);root=new LinearLayout(this);root.setOrientation(1);root.setPadding(24,24,24,24);scroll.addView(root);setContentView(scroll);
+  text(root,"订阅上传助手",23);
+  text(root,"使用手机当前网络拉取并上传CF。仅手动更新；请求会遵循手机VPN/代理路由。HTTP订阅明文传输，建议使用HTTPS。",13);
+  address=input(root,"CF管理地址，例如 https://xxx.workers.dev",prefs.getString("base",""),false);
+  username=input(root,"Worker USERNAME",prefs.getString("user",""),false);
+  password=input(root,"Worker PASSWORD（不保存）","",true);
+  button(root,"登录",()->{String bAddress=address.getText().toString(),bUser=username.getText().toString(),bPassword=password.getText().toString();runTask(()->{base=validateBase(bAddress);session="";JSONObject reply=api("/login",new JSONObject().put("username",bUser).put("password",bPassword));if(!reply.optBoolean("ok"))throw new Exception("登录失败");saveSession();prefs.edit().putString("base",base).putString("user",bUser).apply();JSONArray data=sourceList();ui(()->{password.setText("");render(data);});return "登录成功";});});
+  uas=input(root,"候选UA，每行一个",prefs.getString("uas","mihomo\nclash-verge/v2.3.5\nclash.meta\nclash"),false);uas.setSingleLine(false);uas.setMinLines(3);
+  button(root,"保存UA列表（本手机使用）",()->prefs.edit().putString("uas",uas.getText().toString()).apply());
+  button(root,"恢复登录并刷新来源",()->{String bAddress=address.getText().toString();runTask(()->{base=validateBase(bAddress);session=loadSession();JSONArray data=sourceList();ui(()->render(data));return "已读取来源";});});
+  button(root,"添加订阅",this::addDialog);
+  button(root,"更新全部",()->{String uaText=uas.getText().toString();runTask(()->{JSONArray sources=sourceList();int ok=0;StringBuilder errors=new StringBuilder();for(int i=0;i<sources.length();i++){JSONObject source=sources.getJSONObject(i);try{update(source,uaText);ok++;}catch(Exception e){errors.append(source.optString("prefix")).append("：").append(e.getMessage()).append('\n');}}JSONArray data=sourceList();ui(()->render(data));return "完成 "+ok+"/"+sources.length()+"\n"+errors;});});
+  status=text(root,"填写CF地址和Worker登录信息。机场密码不需要填写在这里。",13);status.setTextIsSelectable(true);
+  list=new LinearLayout(this);list.setOrientation(1);root.addView(list);
+ }
+ String validateBase(String raw)throws Exception{URI u=new URI(raw.trim());if(!"https".equalsIgnoreCase(u.getScheme())||u.getHost()==null||u.getRawUserInfo()!=null||u.getRawQuery()!=null||u.getRawFragment()!=null||!(u.getPath()==null||u.getPath().isEmpty()||u.getPath().equals("/")))throw new Exception("CF地址须为HTTPS根地址，不带/mobile或/sub路径");return u.getScheme()+"://"+u.getRawAuthority();}
+ TextView text(LinearLayout box,String value,int size){TextView v=new TextView(this);v.setText(value);v.setTextSize(size);v.setPadding(0,10,0,10);box.addView(v);return v;}
+ EditText input(LinearLayout box,String hint,String value,boolean secret){EditText e=new EditText(this);e.setHint(hint);e.setText(value);e.setTextSize(14);e.setSingleLine(true);if(secret)e.setInputType(129);box.addView(e,new LinearLayout.LayoutParams(-1,-2));return e;}
+ void button(LinearLayout box,String label,Runnable action){Button b=new Button(this);b.setText(label);box.addView(b);b.setOnClickListener(v->action.run());}
+ void ui(Runnable task){runOnUiThread(()->{if(!isFinishing()&&!isDestroyed())task.run();});}
+ interface Job{String perform()throws Exception;}
+ void runTask(Job job){if(working){status.setText("正在执行，请稍候");return;}working=true;status.setText("处理中…");executor.execute(()->{try{String result=job.perform();ui(()->status.setText(result));}catch(Exception e){ui(()->status.setText("失败："+safeError(e)));}finally{ui(()->working=false);}});}
+ String safeError(Exception e){if(e instanceof java.net.SocketTimeoutException)return "网络请求超时";if(e instanceof javax.net.ssl.SSLException)return "TLS证书或握手失败（不自动跳过验证）";if(e instanceof UnknownHostException)return "域名解析失败";if(e instanceof java.net.ConnectException)return "无法连接服务器";String msg=e.getMessage();if(msg!=null&&!msg.contains("://")&&msg.length()<240)return msg;return e.getClass().getSimpleName();}
+ JSONArray sourceList()throws Exception{return api("/api/mobile/list",null).getJSONArray("sources");}
+ void render(JSONArray sources){list.removeAllViews();for(int i=0;i<sources.length();i++){try{JSONObject source=sources.getJSONObject(i);LinearLayout card=new LinearLayout(this);card.setOrientation(1);card.setPadding(16,12,16,12);card.setBackgroundColor(Color.rgb(35,40,48));LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);p.setMargins(0,16,0,0);list.addView(card,p);String host=URI.create(source.getString("url")).getHost();text(card,source.optString("prefix")+" · "+host,17);text(card,"快照节点："+source.optInt("nodeCount")+"；上传时间："+(source.optLong("uploadedAt")>0?new Date(source.optLong("uploadedAt")).toString():"尚未上传"),12);
+ JSONObject t=source.optJSONObject("traffic");ProgressBar bar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);bar.setMax(1000);card.addView(bar);if(t!=null&&t.optDouble("total")>0&&!t.isNull("used")){double total=t.optDouble("total"),used=t.optDouble("used");bar.setProgress((int)Math.min(1000,Math.max(0,used/total*1000)));text(card,bytes(used)+" / "+bytes(total)+String.format(Locale.ROOT,"  %.1f%%",used/total*100),13);text(card,"剩余："+bytes(Math.max(0,total-used)),12);}else text(card,source.optString("trafficIssue","流量数据不完整，可在CF手机页面设置总量"),12);
+ button(card,"拉取并上传",()->{String uaText=uas.getText().toString();runTask(()->{String result=update(source,uaText);JSONArray next=sourceList();ui(()->render(next));return result;});});button(card,"修改地址 / 前缀",()->editDialog(source));button(card,"删除",()->new AlertDialog.Builder(this).setMessage("从聚合移除此来源？").setPositiveButton("删除",(d,w)->runTask(()->{api("/api/mobile/delete",new JSONObject().put("id",source.getString("id")));JSONArray next=sourceList();ui(()->render(next));return "已删除";})).setNegativeButton("取消",null).show());}catch(Exception e){text(list,"来源格式异常",13);}}}
+ String bytes(double n){if(n<1099511627776d)return String.format(Locale.ROOT,"%.2f GB",n/1073741824d);return String.format(Locale.ROOT,"%.2f TB",n/1099511627776d);}
+ void addDialog(){LinearLayout box=new LinearLayout(this);box.setPadding(20,0,20,0);box.setOrientation(1);EditText url=input(box,"上游订阅URL","",false),prefix=input(box,"前缀（可选）","",false);new AlertDialog.Builder(this).setTitle("添加手机订阅").setView(box).setNegativeButton("取消",null).setPositiveButton("保存",(d,w)->{String u=url.getText().toString(),p=prefix.getText().toString();runTask(()->{api("/api/mobile/add",new JSONObject().put("url",u).put("prefix",p));JSONArray next=sourceList();ui(()->render(next));return "已添加，请拉取上传";});}).show();}
+ void editDialog(JSONObject source){LinearLayout box=new LinearLayout(this);box.setPadding(20,0,20,0);box.setOrientation(1);EditText url=input(box,"订阅URL",source.optString("url"),false),prefix=input(box,"前缀",source.optString("prefix"),false);new AlertDialog.Builder(this).setTitle("编辑订阅").setView(box).setNegativeButton("取消",null).setPositiveButton("保存",(d,w)->{String u=url.getText().toString(),p=prefix.getText().toString();runTask(()->{JSONObject reply=api("/api/mobile/update",new JSONObject().put("id",source.getString("id")).put("url",u).put("prefix",p));JSONArray next=sourceList();ui(()->render(next));return reply.optString("message","已保存");});}).show();}
+ static class Net{int status;String body,info,cookie;}
+ Net request(String address,String method,String payload,String ua,boolean cf)throws Exception{
+  URL next=new URL(address);if(cf&&!next.toString().startsWith(base+"/"))throw new Exception("CF地址不匹配");
+  for(int redirects=0;redirects<=5;redirects++){
+   if(!next.getProtocol().equals("https")&&!next.getProtocol().equals("http"))throw new Exception("仅支持HTTP/HTTPS");
+   HttpURLConnection c=(HttpURLConnection)next.openConnection();try{
+    c.setInstanceFollowRedirects(false);c.setConnectTimeout(15000);c.setReadTimeout(20000);c.setRequestMethod(method);c.setRequestProperty("User-Agent",ua);c.setRequestProperty("Accept","text/plain, text/yaml, application/json, */*");
+    if(cf){c.setRequestProperty("Origin",base);if(!session.isEmpty())c.setRequestProperty("Cookie","token="+session);}
+    if(payload!=null){c.setDoOutput(true);c.setRequestProperty("Content-Type","application/json;charset=utf-8");try(OutputStream out=c.getOutputStream()){out.write(payload.getBytes(StandardCharsets.UTF_8));}}
+    int code=c.getResponseCode();if(code>=300&&code<400){String location=c.getHeaderField("Location");if(cf)throw new Exception("CF发生重定向，请填写最终HTTPS根地址");if(location==null)throw new Exception("重定向缺少地址");URL target=new URL(next,location);if(next.getProtocol().equals("https")&&!target.getProtocol().equals("https"))throw new Exception("拒绝HTTPS降级到HTTP");next=target;continue;}
+    Net n=new Net();n.status=code;n.info=c.getHeaderField("subscription-userinfo");String set=c.getHeaderField("Set-Cookie");if(cf&&set!=null&&set.startsWith("token="))n.cookie=set.substring(6).split(";",2)[0];InputStream in=code>=400?c.getErrorStream():c.getInputStream();ByteArrayOutputStream data=new ByteArrayOutputStream();if(in!=null)try(InputStream stream=in){byte[] chunk=new byte[8192];int count;while((count=stream.read(chunk))!=-1){if(data.size()+count>LIMIT)throw new Exception("响应超过8MB");data.write(chunk,0,count);}}n.body=data.toString("UTF-8");return n;
+   }finally{c.disconnect();}
+  }throw new Exception("重定向次数过多");
+ }
+ JSONObject api(String path,JSONObject data)throws Exception{Net n=request(base+path,data==null?"GET":"POST",data==null?null:data.toString(),"SubscriptionUploader/1.0",true);if(n.cookie!=null)session=n.cookie;if(n.status==401){session="";throw new Exception("登录已失效，请重新登录");}JSONObject result;try{result=new JSONObject(n.body);}catch(Exception e){throw new Exception("CF接口未返回JSON，HTTP "+n.status);}if(n.status>=400||!result.optBoolean("ok",true))throw new Exception(result.optString("message","CF请求失败，HTTP "+n.status));return result;}
+ String update(JSONObject source,String uaText)throws Exception{
+  LinkedHashSet<String> candidates=new LinkedHashSet<>();for(String line:uaText.split("\\r?\\n")){String ua=line.trim();if(!ua.isEmpty()){if(ua.length()>1024||ua.contains("\r"))throw new Exception("UA格式无效");candidates.add(ua);}}if(candidates.isEmpty())candidates.add("mihomo");if(candidates.size()>12)throw new Exception("最多12个候选UA");
+  String upstream=source.getString("url");URI parsed=new URI(upstream);if(parsed.getRawUserInfo()!=null||!("https".equals(parsed.getScheme())||"http".equals(parsed.getScheme())))throw new Exception("上游地址无效");
+  List<JSONObject> best=null;String bestUA="",traffic="";StringBuilder log=new StringBuilder();
+  for(String ua:candidates){try{Net n=request(upstream,"GET",null,ua,false);if(n.status!=200){log.append(ua).append("：HTTP ").append(n.status).append('\n');continue;}if(traffic.isEmpty()&&completeHeader(n.info))traffic=n.info;List<JSONObject> nodes=decode(n.body);log.append(ua).append("：解析 ").append(nodes.size()).append(" 个节点\n");if(best==null||nodes.size()>best.size()){best=nodes;bestUA=ua;}if(traffic.isEmpty()&&completeHeader(n.info))traffic=n.info;}catch(Exception e){log.append(ua).append("：").append(safeError(e)).append('\n');}}
+  if(best==null||best.isEmpty())throw new Exception("未取得可上传节点；旧快照不变\n"+log);
+  JSONArray list=new JSONArray();for(JSONObject node:best)list.put(node);
+  JSONObject reply=api("/api/mobile/upload",new JSONObject().put("id",source.getString("id")).put("sourceURL",upstream).put("content",new JSONObject().put("proxies",list).toString()).put("userinfo",traffic).put("method","manual"));
+  return "节点采用UA："+bestUA+"\n"+log+reply.optString("message")+(traffic.isEmpty()?"\n未取得完整流量头，CF将按已设置总量和配置节点名计算。":"\n已上传流量响应头");
+ }
+ boolean completeHeader(String header){if(header==null)return false;Map<String,Double> fields=new HashMap<>();for(String p:header.split(";")){String[] kv=p.trim().split("=",2);if(kv.length==2)try{fields.put(kv[0].trim().toLowerCase(Locale.ROOT),Double.parseDouble(kv[1].trim()));}catch(Exception ignored){}}return fields.containsKey("upload")&&fields.containsKey("download")&&fields.containsKey("total")&&fields.get("total")>0;}
+ List<JSONObject> decode(String raw)throws Exception{
+  String text=raw.trim();if(text.startsWith("\uFEFF"))text=text.substring(1);if(!text.contains("://")&&!text.contains("proxies:")&&!text.startsWith("{")&&!text.startsWith("[")){try{text=new String(android.util.Base64.decode(text,android.util.Base64.DEFAULT|android.util.Base64.URL_SAFE),StandardCharsets.UTF_8).trim();}catch(Exception ignored){}}
+  List<JSONObject> nodes=new ArrayList<>();
+  if(text.contains("proxies:")||text.startsWith("{")||text.startsWith("[")){
+   LoaderOptions options=new LoaderOptions();options.setAllowDuplicateKeys(false);options.setMaxAliasesForCollections(30);options.setCodePointLimit(LIMIT);Yaml yaml=new Yaml(new SafeConstructor(options));Object data=yaml.load(text);Object values=data instanceof Map?((Map<?,?>)data).get("proxies"):data;if(!(values instanceof List))throw new Exception("配置中没有proxies数组");for(Object item:(List<?>)values){if(item instanceof Map){JSONObject node=new JSONObject((Map<?,?>)item);if(node.has("type")&&node.has("server")&&node.optInt("port")>0)nodes.add(node);}}return nodes;
+  }
+  for(String line:text.split("\\r?\\n")){line=line.trim();if(line.isEmpty())continue;try{JSONObject node=parseLink(line);if(node!=null)nodes.add(node);}catch(Exception ignored){}}
+  return nodes;
+ }
+ String dec(String value)throws Exception{return URLDecoder.decode(value==null?"":value.replace("+","%2B"),"UTF-8");}
+ JSONObject parseLink(String line)throws Exception{
+  if(line.startsWith("ss://"))return parseSS(line);
+  if(line.startsWith("vmess://")){String value=line.substring(8).split("#",2)[0];JSONObject d=new JSONObject(new String(android.util.Base64.decode(value,android.util.Base64.DEFAULT|android.util.Base64.URL_SAFE),StandardCharsets.UTF_8));JSONObject n=new JSONObject().put("name",d.optString("ps","vmess")).put("type","vmess").put("server",d.getString("add")).put("port",d.getInt("port")).put("uuid",d.getString("id")).put("alterId",d.optInt("aid")).put("cipher",d.optString("scy","auto")).put("udp",true);if(d.optString("tls").equals("tls")||d.optString("tls").equals("true"))n.put("tls",true);if(d.has("sni"))n.put("servername",d.getString("sni"));for(String k:new String[]{"skip-cert-verify","allowInsecure","insecure"})if(d.has(k)){n.put("skip-cert-verify",flag(d.optString(k)));break;}String net=d.optString("net");if(!net.isEmpty()&&!net.equals("tcp"))n.put("network",net);if(net.equals("ws")){JSONObject ws=new JSONObject().put("path",d.optString("path","/"));if(!d.optString("host").isEmpty())ws.put("headers",new JSONObject().put("Host",d.getString("host")));n.put("ws-opts",ws);}return n;}
+  URI u=new URI(line);String type=u.getScheme();if(type==null)return null;if(type.equals("hy2"))type="hysteria2";if(!Arrays.asList("vless","trojan","anytls","hysteria2","tuic").contains(type))return null;
+  Map<String,String> q=new HashMap<>();if(u.getRawQuery()!=null)for(String p:u.getRawQuery().split("&")){String[] pair=p.split("=",2);q.put(dec(pair[0]),pair.length>1?dec(pair[1]):"");}String auth=u.getRawUserInfo();if(auth==null||u.getHost()==null)throw new Exception("Invalid URI");String server=u.getHost().replace("[","").replace("]","");JSONObject n=new JSONObject().put("name",u.getRawFragment()==null?type+"-"+server:dec(u.getRawFragment())).put("type",type).put("server",server).put("port",u.getPort()>0?u.getPort():443).put("udp",true);
+  if(type.equals("vless"))n.put("uuid",dec(auth));else if(type.equals("tuic")){String[] pair=auth.split(":",2);if(pair.length!=2)throw new Exception("Invalid TUIC");n.put("uuid",dec(pair[0])).put("password",dec(pair[1]));}else n.put("password",dec(auth));
+  String sni=q.getOrDefault("sni",q.getOrDefault("peer",""));if(!sni.isEmpty())n.put(type.equals("vless")?"servername":"sni",sni);
+  for(String k:new String[]{"skip-cert-verify","insecure","allowInsecure","allow_insecure"})if(q.containsKey(k)){n.put("skip-cert-verify",flag(q.get(k)));break;}
+  if(q.containsKey("alpn"))n.put("alpn",new JSONArray(Arrays.asList(q.get("alpn").split(","))));if(type.equals("vless")||type.equals("trojan")){String security=q.getOrDefault("security","");if(type.equals("trojan")||security.equals("tls")||security.equals("reality"))n.put("tls",true);if(q.containsKey("fp"))n.put("client-fingerprint",q.get("fp"));if(q.containsKey("flow"))n.put("flow",q.get("flow"));if(security.equals("reality")){JSONObject r=new JSONObject().put("public-key",q.get("pbk"));if(q.containsKey("sid"))r.put("short-id",q.get("sid"));n.put("reality-opts",r);}String network=q.getOrDefault("type","tcp");if(!network.equals("tcp"))n.put("network",network);if(network.equals("ws")){JSONObject ws=new JSONObject().put("path",q.getOrDefault("path","/"));if(q.containsKey("host"))ws.put("headers",new JSONObject().put("Host",q.get("host")));n.put("ws-opts",ws);}if(network.equals("grpc"))n.put("grpc-opts",new JSONObject().put("grpc-service-name",q.getOrDefault("serviceName","")));}
+  if(type.equals("tuic")){for(String[] pair:new String[][]{{"congestion_control","congestion-controller"},{"congestion-controller","congestion-controller"},{"udp_relay_mode","udp-relay-mode"}})if(q.containsKey(pair[0]))n.put(pair[1],q.get(pair[0]));}
+  if(type.equals("hysteria2")){if(q.containsKey("obfs"))n.put("obfs",q.get("obfs"));if(q.containsKey("obfs-password"))n.put("obfs-password",q.get("obfs-password"));}return n;
+ }
+ JSONObject parseSS(String line)throws Exception{
+  String body=line.substring(5),name="ss",query="";int hash=body.indexOf('#');if(hash>=0){name=dec(body.substring(hash+1));body=body.substring(0,hash);}int qm=body.indexOf('?');if(qm>=0){query=body.substring(qm+1);body=body.substring(0,qm);}if(query.contains("plugin="))throw new Exception("SS插件分享链接请使用YAML订阅");
+  if(!body.contains("@"))body=new String(android.util.Base64.decode(dec(body),android.util.Base64.DEFAULT|android.util.Base64.URL_SAFE),StandardCharsets.UTF_8);
+  int at=body.lastIndexOf('@');if(at<0)throw new Exception("Invalid SS");String auth=dec(body.substring(0,at));if(!auth.contains(":"))auth=new String(android.util.Base64.decode(auth,android.util.Base64.DEFAULT|android.util.Base64.URL_SAFE),StandardCharsets.UTF_8);int colon=auth.indexOf(':');if(colon<0)throw new Exception("Invalid SS auth");URI endpoint=new URI("ss://"+body.substring(at+1));return new JSONObject().put("name",name).put("type","ss").put("server",endpoint.getHost().replace("[","").replace("]","")).put("port",endpoint.getPort()).put("cipher",auth.substring(0,colon)).put("password",auth.substring(colon+1)).put("udp",true);
+ }
+ boolean flag(String s){return Arrays.asList("true","1","yes").contains(s.toLowerCase(Locale.ROOT));}
+ javax.crypto.SecretKey key()throws Exception{KeyStore ks=KeyStore.getInstance("AndroidKeyStore");ks.load(null);if(!ks.containsAlias("cf-session")){KeyGenerator gen=KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore");gen.init(new KeyGenParameterSpec.Builder("cf-session",KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());gen.generateKey();}return (javax.crypto.SecretKey)ks.getKey("cf-session",null);}
+ void saveSession()throws Exception{Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.ENCRYPT_MODE,key());String encrypted=android.util.Base64.encodeToString(cipher.doFinal((base+"\n"+session).getBytes(StandardCharsets.UTF_8)),android.util.Base64.NO_WRAP);String iv=android.util.Base64.encodeToString(cipher.getIV(),android.util.Base64.NO_WRAP);prefs.edit().putString("session",encrypted).putString("iv",iv).apply();}
+ String loadSession()throws Exception{String value=prefs.getString("session","");if(value.isEmpty())throw new Exception("没有保存的登录，请先登录");Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.DECRYPT_MODE,key(),new GCMParameterSpec(128,android.util.Base64.decode(prefs.getString("iv",""),android.util.Base64.DEFAULT)));String decoded=new String(cipher.doFinal(android.util.Base64.decode(value,android.util.Base64.DEFAULT)),StandardCharsets.UTF_8);String[] parts=decoded.split("\n",2);if(parts.length!=2||!parts[0].equals(base))throw new Exception("地址已改变，请重新登录");return parts[1];}
+ @Override public void onDestroy(){super.onDestroy();executor.shutdownNow();}
+}
