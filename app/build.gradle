@@ -10,7 +10,9 @@ android {
    storeFile file(storeFilePath)
    storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
    keyAlias System.getenv('ANDROID_KEY_ALIAS')
-   keyPassword System.getenv('ANDROID_KEY_PASSWORD')
+   // The bootstrap workflow creates the default PKCS12 keystore.
+   // PKCS12 uses the store password for the private key password.
+   keyPassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
   }
  }
  buildTypes { release { signingConfig signingConfigs.release; minifyEnabled false } }
