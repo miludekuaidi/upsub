@@ -80,25 +80,48 @@ public class MainActivity extends Activity {
   String upstream=source.getString("url");URI parsed=new URI(upstream);if(parsed.getRawUserInfo()!=null||!("https".equals(parsed.getScheme())||"http".equals(parsed.getScheme())))throw new Exception("上游地址无效");
   List<JSONObject> best=null;String bestUA="",traffic="";StringBuilder log=new StringBuilder();
   for(String ua:candidates){try{Net n=request(upstream,"GET",null,ua,false);if(n.status!=200){log.append(ua).append("：HTTP ").append(n.status).append('\n');continue;}if(traffic.isEmpty()&&completeHeader(n.info))traffic=n.info;List<JSONObject> nodes=decode(n.body);log.append(ua).append("：解析 ").append(nodes.size()).append(" 个节点\n");if(best==null||nodes.size()>best.size()){best=nodes;bestUA=ua;}if(traffic.isEmpty()&&completeHeader(n.info))traffic=n.info;}catch(Exception e){log.append(ua).append("：").append(safeError(e)).append('\n');}}
-  if(best==null||best.isEmpty())throw new Exception("未取得可上传节点；旧快照不变\n"+log);
+  if(best==null||best.isEmpty())throw new Exception("未取得可上传节点；旧快照不变\n候选UA均未解析出有效节点（已尝试YAML/JSON、Base64和分享链接）\n"+log);
   JSONArray list=new JSONArray();for(JSONObject node:best)list.put(node);
   JSONObject reply=api("/api/mobile/upload",new JSONObject().put("id",source.getString("id")).put("sourceURL",upstream).put("content",new JSONObject().put("proxies",list).toString()).put("userinfo",traffic).put("method","manual"));
   return "节点采用UA："+bestUA+"\n"+log+reply.optString("message")+(traffic.isEmpty()?"\n未取得完整流量头，CF将按已设置总量和配置节点名计算。":"\n已上传流量响应头");
  }
  boolean completeHeader(String header){if(header==null)return false;Map<String,Double> fields=new HashMap<>();for(String p:header.split(";")){String[] kv=p.trim().split("=",2);if(kv.length==2)try{fields.put(kv[0].trim().toLowerCase(Locale.ROOT),Double.parseDouble(kv[1].trim()));}catch(Exception ignored){}}return fields.containsKey("upload")&&fields.containsKey("download")&&fields.containsKey("total")&&fields.get("total")>0;}
  List<JSONObject> decode(String raw)throws Exception{
-  String text=raw.trim();if(text.startsWith("\uFEFF"))text=text.substring(1);if(!text.contains("://")&&!text.contains("proxies:")&&!text.startsWith("{")&&!text.startsWith("[")){try{text=new String(android.util.Base64.decode(text,android.util.Base64.DEFAULT|android.util.Base64.URL_SAFE),StandardCharsets.UTF_8).trim();}catch(Exception ignored){}}
+  String original=raw==null?"":raw.trim();
+  if(original.startsWith("\uFEFF"))original=original.substring(1).trim();
   List<JSONObject> nodes=new ArrayList<>();
-  if(text.contains("proxies:")||text.startsWith("{")||text.startsWith("[")){
-   LoaderOptions options=new LoaderOptions();options.setAllowDuplicateKeys(false);options.setMaxAliasesForCollections(30);options.setCodePointLimit(LIMIT);Yaml yaml=new Yaml(new SafeConstructor(options));Object data=yaml.load(text);Object values=data instanceof Map?((Map<?,?>)data).get("proxies"):data;if(!(values instanceof List))throw new Exception("配置中没有proxies数组");for(Object item:(List<?>)values){try{if(item instanceof Map){JSONObject node=mapObject((Map<?,?>)item);if(node.has("type")&&node.has("server")&&node.optInt("port")>0)nodes.add(node);}}catch(Exception ignored){}}
-   if(nodes.isEmpty()){
-    for(String line:text.split("\\r?\\n")){String row=line.trim();if(!row.startsWith("-")||!row.contains("type"))continue;try{Object item=yaml.load(row.substring(1).trim());if(item instanceof Map){JSONObject node=mapObject((Map<?,?>)item);if(node.has("type")&&node.has("server")&&node.optInt("port")>0)nodes.add(node);}}catch(Exception ignored){}}
-   }
-   return nodes;
+  // Try the response as YAML/JSON first. A malformed YAML branch must not stop fallbacks.
+  addConfigNodes(original,nodes);
+  if(!nodes.isEmpty())return nodes;
+  // Then try Base64, including URL-safe and whitespace-padded subscriptions.
+  String decoded="";
+  try{
+   String compact=original.replaceAll("\\s+","");
+   byte[] bytes=android.util.Base64.decode(compact,android.util.Base64.DEFAULT|android.util.Base64.URL_SAFE);
+   decoded=new String(bytes,StandardCharsets.UTF_8).trim();
+  }catch(Exception ignored){}
+  if(!decoded.isEmpty()&&!decoded.equals(original)){
+   addConfigNodes(decoded,nodes);
+   if(!nodes.isEmpty())return nodes;
+   addShareLinks(decoded,nodes);
+   if(!nodes.isEmpty())return nodes;
   }
-  for(String line:text.split("\\r?\\n")){line=line.trim();if(line.isEmpty())continue;try{JSONObject node=parseLink(line);if(node!=null)nodes.add(node);}catch(Exception ignored){}}
+  addShareLinks(original,nodes);
   return nodes;
  }
+ void addConfigNodes(String text,List<JSONObject> nodes){
+  if(text==null||text.isEmpty())return;
+  try{
+   LoaderOptions options=new LoaderOptions();options.setAllowDuplicateKeys(false);options.setMaxAliasesForCollections(30);options.setCodePointLimit(LIMIT);
+   Yaml yaml=new Yaml(new SafeConstructor(options));Object data=yaml.load(text);
+   Object values=data instanceof Map?((Map<?,?>)data).get("proxies"):data;
+   if(values instanceof List)for(Object item:(List<?>)values)addMapNode(item,nodes);
+  }catch(Exception ignored){}
+  // Also handle a stream where the top-level proxies list has flow-map lines.
+  if(nodes.isEmpty())for(String line:text.split("\\r?\\n")){String row=line.trim();if(!row.startsWith("-")||!row.contains("type"))continue;try{Object item=new Yaml().load(row.substring(1).trim());addMapNode(item,nodes);}catch(Exception ignored){}}
+ }
+ void addMapNode(Object item,List<JSONObject> nodes){try{if(!(item instanceof Map))return;JSONObject node=mapObject((Map<?,?>)item);int port=node.optInt("port",0);if(node.has("type")&&node.has("server")&&port>0)nodes.add(node);}catch(Exception ignored){}}
+ void addShareLinks(String text,List<JSONObject> nodes){if(text==null)return;for(String line:text.split("\\r?\\n")){String row=line.trim();if(row.isEmpty())continue;try{JSONObject node=parseLink(row);if(node!=null)nodes.add(node);}catch(Exception ignored){}}}
  JSONObject mapObject(Map<?,?> map)throws Exception{JSONObject out=new JSONObject();for(Map.Entry<?,?> entry:map.entrySet()){if(entry.getKey()!=null)out.put(String.valueOf(entry.getKey()),jsonValue(entry.getValue()));}return out;}
  Object jsonValue(Object value)throws Exception{if(value instanceof Map)return mapObject((Map<?,?>)value);if(value instanceof List){JSONArray array=new JSONArray();for(Object item:(List<?>)value)array.put(jsonValue(item));return array;}return value;}
  String dec(String value)throws Exception{return URLDecoder.decode(value==null?"":value.replace("+","%2B"),"UTF-8");}
