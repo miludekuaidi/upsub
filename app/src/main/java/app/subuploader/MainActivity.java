@@ -5,6 +5,7 @@ import android.os.*;
 import android.content.*;
 import android.graphics.Color;
 import android.view.*;
+import android.view.WindowInsets;
 import android.widget.*;
 import android.security.keystore.*;
 import androidx.work.*;
@@ -28,9 +29,9 @@ public class MainActivity extends Activity {
  String base="",session=""; boolean working=false;
  android.content.SharedPreferences prefs;
  static final int LIMIT=8*1024*1024;
- @Override public void onCreate(Bundle b){super.onCreate(b);prefs=getSharedPreferences("settings",MODE_PRIVATE);getWindow().setStatusBarColor(Color.rgb(15,17,21));build();startRequestWatcher();autoRestoreSession();}
+ @Override public void onCreate(Bundle b){super.onCreate(b);prefs=getSharedPreferences("settings",MODE_PRIVATE);getWindow().setStatusBarColor(Color.rgb(15,17,21));getWindow().setNavigationBarColor(Color.rgb(15,17,21));if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(true);build();startRequestWatcher();autoRestoreSession();}
  void build(){
-  ScrollView scroll=new ScrollView(this);root=new LinearLayout(this);root.setOrientation(1);root.setPadding(24,48,24,24);scroll.addView(root);setContentView(scroll);
+  ScrollView scroll=new ScrollView(this);root=new LinearLayout(this);root.setOrientation(1);root.setPadding(24,24,24,24);scroll.addView(root);setContentView(scroll);scroll.setOnApplyWindowInsetsListener((view,insets)->{int top=0,bottom=0;if(Build.VERSION.SDK_INT>=23){top=insets.getSystemWindowInsetTop();bottom=insets.getSystemWindowInsetBottom();}root.setPadding(24,top+24,24,bottom+24);return insets;});scroll.requestApplyInsets();
   text(root,"订阅上传助手",23);
   text(root,"使用手机当前网络拉取并上传CF。仅手动更新；请求会遵循手机VPN/代理路由。HTTP订阅明文传输，建议使用HTTPS。",13);
   address=input(root,"CF管理地址，例如 https://xxx.workers.dev",prefs.getString("base",""),false);
