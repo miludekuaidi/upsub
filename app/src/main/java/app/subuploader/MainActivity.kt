@@ -42,6 +42,8 @@ private data class Source(
 class MainActivity : ComponentActivity() {
     private val executor = Executors.newSingleThreadExecutor()
     private val prefs by lazy { getSharedPreferences("compose_session", Context.MODE_PRIVATE) }
+    private var activeBase: String = ""
+    private var activeToken: String = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -79,7 +81,7 @@ class MainActivity : ComponentActivity() {
         return pass
     }
 
-    private fun postMobile(path: String, body: JSONObject): JSONObject = JSONObject(request(base, path, "POST", body.toString(), token))
+    private fun postMobile(path: String, body: JSONObject): JSONObject = JSONObject(request(activeBase, path, "POST", body.toString(), activeToken))
 
     private fun updateMobileSource(source: Source, newUrl: String, newPrefix: String) { postMobile("/api/mobile/update", JSONObject().put("id", source.id).put("url", newUrl).put("prefix", newPrefix)) }
     private fun deleteMobileSource(source: Source) { postMobile("/api/mobile/delete", JSONObject().put("id", source.id)) }
@@ -164,6 +166,8 @@ class MainActivity : ComponentActivity() {
                                             conn.outputStream.use { it.write(JSONObject().put("username", username).put("password", password).toString().toByteArray()) }
                                             val cookie = conn.getHeaderField("Set-Cookie")?.substringAfter("token=")?.substringBefore(';') ?: throw Exception("登录响应没有 Cookie")
                                             prefs.edit().putString("base", base).putString("username", username).putString("token", cookie).apply()
+                                            activeBase = base
+                                            activeToken = cookie
                                             token = cookie
                                             val data = readSources(base, cookie)
                                             runOnUiThread { sources = data; message = "登录成功，已读取 ${data.size} 个手机来源"; loading = false }
@@ -181,7 +185,7 @@ class MainActivity : ComponentActivity() {
                     }
                     item { Text(message, color = Color(0xFF9BE7B3)) }
                     items(sources, key = { it.id }) { source ->
-                        SourceCard(source, { ua -> loading=true; executor.execute { try { val r=fetchAndUploadMobile(source,ua); val d=readSources(base,token); runOnUiThread { sources=d; message=r; loading=false } } catch(e:Exception){ runOnUiThread { message="上传失败：${e.message}"; loading=false } } } }, { url,prefix -> executor.execute { try { updateMobileSource(source,url,prefix); val d=readSources(base,token); runOnUiThread { sources=d; message="订阅设置已保存" } } catch(e:Exception){ runOnUiThread { message="保存失败：${e.message}" } } } }, { executor.execute { try { deleteMobileSource(source); val d=readSources(base,token); runOnUiThread { sources=d; message="已删除" } } catch(e:Exception){ runOnUiThread { message="删除失败：${e.message}" } } } }) }
+                        SourceCard(source, { ua -> loading=true; executor.execute { try { activeBase=base; activeToken=token; val r=fetchAndUploadMobile(source,ua); val d=readSources(base,token); runOnUiThread { sources=d; message=r; loading=false } } catch(e:Exception){ runOnUiThread { message="上传失败：${e.message}"; loading=false } } } }, { url,prefix -> executor.execute { try { activeBase=base; activeToken=token; updateMobileSource(source,url,prefix); val d=readSources(base,token); runOnUiThread { sources=d; message="订阅设置已保存" } } catch(e:Exception){ runOnUiThread { message="保存失败：${e.message}" } } } }, { executor.execute { try { activeBase=base; activeToken=token; deleteMobileSource(source); val d=readSources(base,token); runOnUiThread { sources=d; message="已删除" } } catch(e:Exception){ runOnUiThread { message="删除失败：${e.message}" } } } }) }
                 }
             }
         }
