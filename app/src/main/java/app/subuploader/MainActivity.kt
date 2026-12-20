@@ -96,7 +96,7 @@ class MainActivity : ComponentActivity() {
     private fun sourceArray(array: JSONArray, cf: Boolean): List<Source> = buildList {
         for (i in 0 until array.length()) {
             val item = array.getJSONObject(i)
-            add(Source(item.optString("id"), item.optString("url"), item.optString("prefix"), item.optInt("nodeCount"), item.optLong("uploadedAt"), item.optJSONObject("traffic"), cf))
+            add(Source(item.optString("id"), item.optString("url"), item.optString("prefix"), item.optInt("nodeCount"), item.optLong("uploadedAt"), item.optJSONObject("traffic"), "", cf))
         }
     }
 
