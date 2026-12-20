@@ -117,7 +117,14 @@ class MainActivity : ComponentActivity() {
 
     private fun addMobile(url: String, prefix: String) { api("/api/mobile/add", JSONObject().put("url", url).put("prefix", prefix)) }
     private fun addCf(url: String, prefix: String) { api("/api/add", JSONObject().put("link", url).put("prefix", prefix)) }
-    private fun estimateNodes(content: String): Int { val decoded=try{if(content.contains("://"))content else String(android.util.Base64.decode(content.replace(Regex("\\s+"),""),android.util.Base64.DEFAULT or android.util.Base64.URL_SAFE))}catch(_:Exception){content};return Regex("(?m)^(?:vless|vmess|trojan|ss|tuic|hysteria2|hy2|anytls)://").findAll(decoded).count()+Regex("(?m)^\\s*-\\s*(?:\\{|name\\s*:)").findAll(decoded).count() }
+    private fun estimateNodes(content: String): Int {
+        val decoded = try {
+            if (content.contains("://")) content else String(android.util.Base64.decode(content.replace(Regex("""\s+"""), ""), android.util.Base64.DEFAULT or android.util.Base64.URL_SAFE))
+        } catch (_: Exception) { content }
+        val links = Regex("""(?m)^(?:vless|vmess|trojan|ss|tuic|hysteria2|hy2|anytls)://""").findAll(decoded).count()
+        val yamlNodes = Regex("""(?m)^\s*-\s*(?:\{|name\s*:|type\s*:)""").findAll(decoded).count()
+        return links + yamlNodes
+    }
     private fun uploadMobileBest(source: Source, candidates: List<String>): String { var best="";var bestInfo="";var bestUa="";var count=-1;val log=StringBuilder();for(ua in candidates.map{it.trim()}.filter{it.isNotEmpty()}.distinct().take(12)){try{val c=URL(source.url).openConnection() as HttpURLConnection;c.connectTimeout=15000;c.readTimeout=30000;c.setRequestProperty("User-Agent",ua);c.setRequestProperty("Accept","text/plain, text/yaml, application/json, */*");if(c.responseCode!=200){log.append(ua).append("：HTTP ").append(c.responseCode).append('\\n');continue};val body=c.inputStream.bufferedReader().use{it.readText()};val n=estimateNodes(body);log.append(ua).append("：解析 ").append(n).append(" 个节点\\n");if(n>count){count=n;best=body;bestInfo=c.getHeaderField("subscription-userinfo")?:"";bestUa=ua}}catch(e:Exception){log.append(ua).append("：失败\\n")}};if(count<=0)throw Exception("候选UA均未解析到节点\\n$log");val r=api("/api/mobile/upload",JSONObject().put("id",source.id).put("sourceURL",source.url).put("content",best).put("userinfo",bestInfo).put("method","android"));return "采用UA：$bestUa\\n$log${r.optString("message","上传成功")}" }
 
     private fun updateMobile(source: Source, url: String, prefix: String) {
