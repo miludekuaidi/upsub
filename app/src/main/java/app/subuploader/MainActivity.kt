@@ -80,7 +80,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun readSources(base: String, token: String): List<Source> {
-        val json = JSONArray(request(base, "/api/mobile/list", "GET", token = token))
+        val response = JSONObject(request(base, "/api/mobile/list", "GET", token = token))
+        val json = response.optJSONArray("sources") ?: throw Exception(response.optString("message", "CF没有返回sources列表"))
         return buildList {
             for (i in 0 until json.length()) {
                 val item = json.getJSONObject(i)
