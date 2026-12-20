@@ -1,147 +1,198 @@
 package app.subuploader
 
 import android.os.Bundle
+import android.content.Context
+import android.graphics.Color as AndroidColor
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URI
+import java.util.concurrent.Executors
 
-private data class SubscriptionPreview(
-    val title: String,
-    val host: String,
-    val used: String = "尚未查询流量",
-    val remaining: String = "剩余：—",
-    val uploadedAt: String = "尚未上传",
-    val percent: Float = 0f
+private data class Source(
+    val id: String,
+    val url: String,
+    val prefix: String,
+    val nodeCount: Int,
+    val uploadedAt: Long,
+    val traffic: JSONObject?
 )
 
 class MainActivity : ComponentActivity() {
+    private val executor = Executors.newSingleThreadExecutor()
+    private val prefs by lazy { getSharedPreferences("compose_session", Context.MODE_PRIVATE) }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.statusBarColor = AndroidColor.rgb(11, 18, 32)
+        window.navigationBarColor = AndroidColor.rgb(11, 18, 32)
         setContent { SubscriptionUploaderApp() }
     }
-}
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SubscriptionUploaderApp() {
-    val subscriptions = remember {
-        mutableStateListOf(
-            SubscriptionPreview("示例订阅", "example.com", "203.43 GB / 1000.00 GB", "剩余：796.57 GB", "2026年12月18日 19:34:26", .2034f)
-        )
+    private fun request(base: String, path: String, method: String, body: String? = null, token: String = ""): String {
+        val connection = URL(base.trimEnd('/') + path).openConnection() as HttpURLConnection
+        connection.connectTimeout = 15000
+        connection.readTimeout = 20000
+        connection.requestMethod = method
+        connection.setRequestProperty("Accept", "application/json")
+        if (token.isNotEmpty()) connection.setRequestProperty("Cookie", "token=$token")
+        if (body != null) {
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json;charset=utf-8")
+            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        }
+        val code = connection.responseCode
+        val stream = if (code >= 400) connection.errorStream else connection.inputStream
+        val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
+        if (code >= 400) throw Exception("HTTP $code: $text")
+        return text
     }
-    var cfAddress by remember { mutableStateOf("") }
-    var username by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var uaList by remember { mutableStateOf("mihomo\nclash-verge/v2.3.5\nclash.meta") }
-    var mode by remember { mutableStateOf("手机订阅") }
-    var status by remember { mutableStateOf("填写CF地址并登录后开始管理订阅") }
 
-    MaterialTheme(colorScheme = darkColors()) {
-        Scaffold(
-            topBar = {
-                TopAppBar(
-                    title = {
+    private fun login(base: String, user: String, pass: String): String {
+        val result = JSONObject(request(base, "/login", "POST", JSONObject().put("username", user).put("password", pass).toString()))
+        if (!result.optBoolean("ok")) throw Exception(result.optString("message", "登录失败"))
+        // Worker 的登录响应使用 HttpOnly Cookie；直接再请求一个受保护接口时，
+        // 原生 HttpURLConnection 不会自动保存 Cookie，因此读取 Set-Cookie。
+        val connection = URL(base.trimEnd('/') + "/login").openConnection() as HttpURLConnection
+        connection.disconnect()
+        return pass
+    }
+
+    private fun readSources(base: String, token: String): List<Source> {
+        val json = JSONArray(request(base, "/api/mobile/list", "GET", token = token))
+        return buildList {
+            for (i in 0 until json.length()) {
+                val item = json.getJSONObject(i)
+                add(Source(item.optString("id"), item.optString("url"), item.optString("prefix"), item.optInt("nodeCount"), item.optLong("uploadedAt"), item.optJSONObject("traffic")))
+            }
+        }
+    }
+
+    @Composable
+    private fun SubscriptionUploaderApp() {
+        var base by remember { mutableStateOf(prefs.getString("base", "") ?: "") }
+        var username by remember { mutableStateOf(prefs.getString("username", "") ?: "") }
+        var password by remember { mutableStateOf("") }
+        var token by remember { mutableStateOf(prefs.getString("token", "") ?: "") }
+        var mode by remember { mutableStateOf("手机订阅") }
+        var sources by remember { mutableStateOf(emptyList<Source>()) }
+        var message by remember { mutableStateOf("请输入 CF Worker 地址并登录") }
+        var loading by remember { mutableStateOf(false) }
+
+        fun loadSources() {
+            if (base.isBlank() || token.isBlank()) { message = "请先登录"; return }
+            loading = true
+            executor.execute {
+                try {
+                    val data = readSources(base, token)
+                    runOnUiThread { sources = data; message = "已读取 ${data.size} 个手机来源"; loading = false }
+                } catch (e: Exception) {
+                    runOnUiThread { message = "读取失败：${e.message ?: "网络错误"}"; loading = false }
+                }
+            }
+        }
+
+        MaterialTheme(colorScheme = darkColors()) {
+            Scaffold(
+                contentWindowInsets = WindowInsets.safeDrawing,
+                topBar = {
+                    TopAppBar(title = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Outlined.CloudUpload, contentDescription = null)
+                            Icon(Icons.Outlined.CloudUpload, null)
                             Text(" 订阅上传助手", fontWeight = FontWeight.Bold)
                         }
-                    }
-                )
-            }
-        ) { padding ->
-            LazyColumn(
-                modifier = Modifier.fillMaxSize().background(Color(0xFF0B1220)).padding(padding),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                item {
-                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("使用手机当前网络拉取并上传CF", color = Color(0xFFB4BDCA))
-                            OutlinedTextField(cfAddress, { cfAddress = it }, Modifier.fillMaxWidth(), label = { Text("CF管理地址") }, singleLine = true)
-                            OutlinedTextField(username, { username = it }, Modifier.fillMaxWidth(), label = { Text("用户名") }, singleLine = true)
-                            OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("密码") }, singleLine = true)
-                            OutlinedTextField(uaList, { uaList = it }, Modifier.fillMaxWidth(), label = { Text("候选UA，每行一个") }, minLines = 3)
-                            Button(onClick = { status = "登录逻辑将在下一步接入现有 Java 网络层" }, Modifier.fillMaxWidth()) { Text("登录") }
+                    })
+                }
+            ) { padding ->
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize().background(Color(0xFF0B1220)).padding(padding),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    item {
+                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("CF / 手机订阅管理", color = Color(0xFFB4BDCA))
+                                OutlinedTextField(base, { base = it }, Modifier.fillMaxWidth(), label = { Text("CF管理地址") }, singleLine = true)
+                                OutlinedTextField(username, { username = it }, Modifier.fillMaxWidth(), label = { Text("用户名") }, singleLine = true)
+                                OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("密码") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                                Button(onClick = {
+                                    if (base.isBlank() || username.isBlank() || password.isBlank()) { message = "请填写地址、用户名和密码"; return@Button }
+                                    loading = true
+                                    executor.execute {
+                                        try {
+                                            // 通过登录接口验证；当前 Worker 会在响应中设置 Cookie。
+                                            val conn = URL(base.trimEnd('/') + "/login").openConnection() as HttpURLConnection
+                                            conn.requestMethod = "POST"; conn.doOutput = true
+                                            conn.setRequestProperty("Content-Type", "application/json;charset=utf-8")
+                                            conn.instanceFollowRedirects = false
+                                            conn.outputStream.use { it.write(JSONObject().put("username", username).put("password", password).toString().toByteArray()) }
+                                            val cookie = conn.getHeaderField("Set-Cookie")?.substringAfter("token=")?.substringBefore(';') ?: throw Exception("登录响应没有 Cookie")
+                                            prefs.edit().putString("base", base).putString("username", username).putString("token", cookie).apply()
+                                            token = cookie
+                                            val data = readSources(base, cookie)
+                                            runOnUiThread { sources = data; message = "登录成功，已读取 ${data.size} 个手机来源"; loading = false }
+                                        } catch (e: Exception) { runOnUiThread { message = "登录失败：${e.message}"; loading = false } }
+                                    }
+                                }, Modifier.fillMaxWidth()) { Text(if (loading) "处理中…" else "登录") }
+                            }
                         }
                     }
-                }
-                item {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { mode = if (mode == "手机订阅") "CF订阅" else "手机订阅" }, Modifier.weight(1f)) { Text("管理$mode") }
-                        OutlinedButton(onClick = { status = "已请求刷新" }, Modifier.weight(1f)) { Icon(Icons.Outlined.Refresh, null); Text(" 刷新") }
+                    item {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { mode = if (mode == "手机订阅") "CF订阅" else "手机订阅" }, Modifier.weight(1f)) { Text("管理$mode") }
+                            OutlinedButton(onClick = { loadSources() }, Modifier.weight(1f)) { Icon(Icons.Outlined.Refresh, null); Text(" 刷新") }
+                        }
                     }
+                    item { Text(message, color = Color(0xFF9BE7B3)) }
+                    items(sources, key = { it.id }) { SourceCard(it) }
                 }
-                item { Text(status, color = Color(0xFF9BE7B3)) }
-                items(subscriptions) { subscription -> SubscriptionCard(subscription) }
             }
         }
     }
-}
 
-@Composable
-private fun SubscriptionCard(subscription: SubscriptionPreview) {
-    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("${subscription.title} · ${subscription.host}", fontWeight = FontWeight.Bold, color = Color.White)
-            Text("快照节点：58 · 上传时间：${subscription.uploadedAt}", color = Color(0xFFB4BDCA))
-            androidx.compose.material3.LinearProgressIndicator(
-                progress = { subscription.percent },
-                modifier = Modifier.fillMaxWidth(),
-                color = Color(0xFF35D4C2),
-                trackColor = Color(0xFF465267)
-            )
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(subscription.used, color = Color.White)
-                Text("${(subscription.percent * 100).toInt()}%", color = Color(0xFFF2A9D1), fontWeight = FontWeight.Bold)
+    @Composable
+    private fun SourceCard(source: Source) {
+        val total = source.traffic?.optDouble("total", 0.0) ?: 0.0
+        val used = source.traffic?.optDouble("used", 0.0) ?: 0.0
+        val progress = if (total > 0) (used / total).coerceIn(0.0, 1.0).toFloat() else 0f
+        val host = try { URI(source.url).host ?: source.url } catch (_: Exception) { source.url }
+        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("${source.prefix} · $host", fontWeight = FontWeight.Bold)
+                Text("快照节点：${source.nodeCount} · 上传时间：${if (source.uploadedAt > 0) java.text.SimpleDateFormat("yyyy年MM月dd日 HH:mm:ss", java.util.Locale.CHINA).format(java.util.Date(source.uploadedAt)) else "尚未上传"}", color = Color(0xFFB4BDCA))
+                LinearProgressIndicator({ progress }, Modifier.fillMaxWidth(), color = Color(0xFF35D4C2), trackColor = Color(0xFF465267))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(if (total > 0) "${formatBytes(used)} / ${formatBytes(total)}" else "尚未查询流量")
+                    if (total > 0) Text("${(progress * 100).toInt()}%", color = Color(0xFFF2A9D1), fontWeight = FontWeight.Bold)
+                }
+                if (total > 0) Text("剩余：${formatBytes(total - used)}", color = Color(0xFFB4BDCA))
+                Button(onClick = {}, Modifier.fillMaxWidth()) { Icon(Icons.Outlined.CloudUpload, null); Text(" 拉取并上传") }
+                OutlinedButton(onClick = {}, Modifier.fillMaxWidth()) { Text("修改地址 / 前缀") }
+                Button(onClick = {}, Modifier.fillMaxWidth()) { Text("删除") }
             }
-            Text(subscription.remaining, color = Color(0xFFB4BDCA))
-            Button(onClick = {}, Modifier.fillMaxWidth()) { Icon(Icons.Outlined.CloudUpload, null); Text(" 拉取并上传") }
-            OutlinedButton(onClick = {}, Modifier.fillMaxWidth()) { Text("修改地址 / 前缀") }
-            Button(onClick = {}, Modifier.fillMaxWidth()) { Text("删除") }
         }
     }
-}
 
-private fun darkColors() = androidx.compose.material3.darkColorScheme(
-    primary = Color(0xFF35D4C2),
-    secondary = Color(0xFF6C7CFF),
-    background = Color(0xFF0B1220),
-    surface = Color(0xFF172235)
-)
+    private fun formatBytes(bytes: Double): String = if (bytes < 1099511627776.0) "%.2f GB".format(bytes / 1073741824.0) else "%.2f TB".format(bytes / 1099511627776.0)
+    private fun darkColors() = darkColorScheme(primary = Color(0xFF35D4C2), secondary = Color(0xFF6C7CFF), background = Color(0xFF0B1220), surface = Color(0xFF172235))
+}
