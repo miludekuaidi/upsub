@@ -115,6 +115,11 @@ class MainActivity : ComponentActivity() {
         return result.optString("message", "上传成功")
     }
 
+    private fun addMobile(url: String, prefix: String) { api("/api/mobile/add", JSONObject().put("url", url).put("prefix", prefix)) }
+    private fun addCf(url: String, prefix: String) { api("/api/add", JSONObject().put("link", url).put("prefix", prefix)) }
+    private fun estimateNodes(content: String): Int { val decoded=try{if(content.contains("://"))content else String(android.util.Base64.decode(content.replace(Regex("\\s+"),""),android.util.Base64.DEFAULT or android.util.Base64.URL_SAFE))}catch(_:Exception){content};return Regex("(?m)^(?:vless|vmess|trojan|ss|tuic|hysteria2|hy2|anytls)://").findAll(decoded).count()+Regex("(?m)^\\s*-\\s*(?:\\{|name\\s*:)").findAll(decoded).count() }
+    private fun uploadMobileBest(source: Source, candidates: List<String>): String { var best="";var bestInfo="";var bestUa="";var count=-1;val log=StringBuilder();for(ua in candidates.map{it.trim()}.filter{it.isNotEmpty()}.distinct().take(12)){try{val c=URL(source.url).openConnection() as HttpURLConnection;c.connectTimeout=15000;c.readTimeout=30000;c.setRequestProperty("User-Agent",ua);c.setRequestProperty("Accept","text/plain, text/yaml, application/json, */*");if(c.responseCode!=200){log.append(ua).append("：HTTP ").append(c.responseCode).append('\\n');continue};val body=c.inputStream.bufferedReader().use{it.readText()};val n=estimateNodes(body);log.append(ua).append("：解析 ").append(n).append(" 个节点\\n");if(n>count){count=n;best=body;bestInfo=c.getHeaderField("subscription-userinfo")?:"";bestUa=ua}}catch(e:Exception){log.append(ua).append("：失败\\n")}};if(count<=0)throw Exception("候选UA均未解析到节点\\n$log");val r=api("/api/mobile/upload",JSONObject().put("id",source.id).put("sourceURL",source.url).put("content",best).put("userinfo",bestInfo).put("method","android"));return "采用UA：$bestUa\\n$log${r.optString("message","上传成功")}" }
+
     private fun updateMobile(source: Source, url: String, prefix: String) {
         api("/api/mobile/update", JSONObject().put("id", source.id).put("url", url).put("prefix", prefix))
     }
@@ -138,6 +143,9 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun AddSubscriptionDialog(onClose:()->Unit,onSave:(String,String,String)->Unit){ var type by remember{mutableStateOf("手机上传")}; var url by remember{mutableStateOf("")}; var prefix by remember{mutableStateOf("")}; AlertDialog(onDismissRequest=onClose,title={Text("添加订阅")},text={Column{OutlinedTextField(url,{url=it},Modifier.fillMaxWidth(),label={Text("订阅地址")},singleLine=true);OutlinedTextField(prefix,{prefix=it},Modifier.fillMaxWidth(),label={Text("前缀")},singleLine=true);Text(type)}},confirmButton={Button(onClick={onSave(type,url,prefix)}){Text("保存")}},dismissButton={TextButton(onClick=onClose){Text("取消")}})}
+
+    @Composable
     private fun SubscriptionUploaderApp() {
         var base by remember { mutableStateOf(prefs.getString("base", "") ?: "") }
         var username by remember { mutableStateOf(prefs.getString("username", "") ?: "") }
@@ -148,6 +156,7 @@ class MainActivity : ComponentActivity() {
         var uaList by remember { mutableStateOf(prefs.getString("uas", "mihomo\nclash-verge/v2.3.5\nclash.meta\nclash") ?: "mihomo") }
         var message by remember { mutableStateOf("请输入 CF Worker 地址并登录") }
         var loading by remember { mutableStateOf(false) }
+        var addOpen by remember { mutableStateOf(false) }
 
         fun reload() {
             if (base.isBlank() || token.isBlank()) { message = "请先登录"; return }
@@ -201,8 +210,10 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     item { Text(message, color = Color(0xFF9BE7B3)) }
+                    item { Button(onClick={addOpen=true},Modifier.fillMaxWidth()){Text("添加订阅")} }
+                    if(addOpen)item{AddSubscriptionDialog(onClose={addOpen=false},onSave={type,url,prefix->executor.execute{try{activeBase=base;activeToken=token;if(type=="手机上传")addMobile(url,prefix)else addCf(url,prefix);runOnUiThread{message="已添加$type";addOpen=false;reload()}}catch(e:Exception){runOnUiThread{message="添加失败：${e.message}"}}}})}
                     items(sources, key = { it.id }) { source -> SourceCard(source, uaList, onUpload = { ua ->
-                        activeBase=base; activeToken=token; loading=true; executor.execute { try { if(source.isCf) { val d=queryCfTraffic(source); runOnUiThread { sources=sources.map { if(it.id==source.id)it.copy(traffic=d)else it }; message="CF流量已刷新";loading=false } } else { val r=uploadMobile(source,ua);val d=readMobileSources();runOnUiThread{sources=d;message=r;loading=false} } }catch(e:Exception){runOnUiThread{message="操作失败：${e.message}";loading=false}} }
+                        activeBase=base; activeToken=token; loading=true; executor.execute { try { if(source.isCf) { val d=queryCfTraffic(source); runOnUiThread { sources=sources.map { if(it.id==source.id)it.copy(traffic=d)else it }; message="CF流量已刷新";loading=false } } else { val r=uploadMobileBest(source,uaList.lines());val d=readMobileSources();runOnUiThread{sources=d;message=r;loading=false} } }catch(e:Exception){runOnUiThread{message="操作失败：${e.message}";loading=false}} }
                     }, onEdit = { url,prefix -> activeBase=base;activeToken=token;executor.execute{try{if(source.isCf)updateCf(source,url,prefix)else updateMobile(source,url,prefix);reload()}catch(e:Exception){runOnUiThread{message="保存失败：${e.message}"}}} }, onDelete = { activeBase=base;activeToken=token;executor.execute{try{if(source.isCf)deleteCf(source)else deleteMobile(source);reload()}catch(e:Exception){runOnUiThread{message="删除失败：${e.message}"}}} }) }
                 }
             }
