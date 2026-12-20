@@ -23,7 +23,7 @@ import javax.crypto.spec.GCMParameterSpec;
 import java.util.*;
 import java.util.concurrent.*;
 
-public class MainActivity extends Activity {
+class LegacyJavaActivity extends Activity {
  final ExecutorService executor=Executors.newSingleThreadExecutor();
  LinearLayout root,list; EditText address,username,password,uas; TextView status; Button modeButton; boolean cfMode=false;
  String base="",session=""; boolean working=false;
