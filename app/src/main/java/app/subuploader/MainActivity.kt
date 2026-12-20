@@ -132,7 +132,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun queryCfTraffic(source: Source): JSONObject {
-        return api("/api/traffic", JSONObject().put("index", source.id.removePrefix("cf-").toInt()).put("value", source.url))
+        return try {
+            api("/api/traffic", JSONObject().put("index", source.id.removePrefix("cf-").toInt()).put("value", source.url))
+        } catch (error: Exception) {
+            if (error.message?.contains("HTTP 409") == true || error.message?.contains("列表已变化") == true) {
+                throw Exception("CF订阅列表已变化，请点击顶部刷新后再查询")
+            }
+            throw error
+        }
     }
 
     @Composable
