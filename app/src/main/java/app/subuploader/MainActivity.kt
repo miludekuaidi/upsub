@@ -72,7 +72,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun api(path: String, body: JSONObject? = null): JSONObject {
-        return JSONObject(request(activeBase, path, if (body == null) "GET" else "POST", body?.toString(), activeToken))
+        val result = JSONObject(request(activeBase, path, if (body == null) "GET" else "POST", body?.toString(), activeToken))
+        if (result.has("ok") && !result.optBoolean("ok")) throw Exception(result.optString("message", "操作失败"))
+        return result
     }
 
     private fun readMobileSources(): List<Source> {
@@ -209,7 +211,95 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun AddSubscriptionDialog(onClose:()->Unit,onSave:(String,String,String)->Unit){ var type by remember{mutableStateOf("手机上传")}; var url by remember{mutableStateOf("")}; var prefix by remember{mutableStateOf("")}; AlertDialog(onDismissRequest=onClose,title={Text("添加订阅")},text={Column{OutlinedTextField(url,{url=it},Modifier.fillMaxWidth(),label={Text("订阅地址")},singleLine=true);OutlinedTextField(prefix,{prefix=it},Modifier.fillMaxWidth(),label={Text("前缀")},singleLine=true);Text(type)}},confirmButton={Button(onClick={onSave(type,url,prefix)}){Text("保存")}},dismissButton={TextButton(onClick=onClose){Text("取消")}})}
+    private fun AddSubscriptionDialog(
+        initialType: String,
+        saving: Boolean,
+        error: String?,
+        onClose: () -> Unit,
+        onSave: (String, String, String) -> Unit
+    ) {
+        var type by remember { mutableStateOf(initialType) }
+        var url by remember { mutableStateOf("") }
+        var prefix by remember { mutableStateOf("") }
+        var inputError by remember { mutableStateOf<String?>(null) }
+
+        AlertDialog(
+            onDismissRequest = { if (!saving) onClose() },
+            title = { Text("添加订阅") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("订阅类型")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = type == "手机订阅",
+                            onClick = { type = "手机订阅"; inputError = null },
+                            enabled = !saving,
+                            label = { Text("手机订阅") },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = type == "CF订阅",
+                            onClick = { type = "CF订阅"; inputError = null },
+                            enabled = !saving,
+                            label = { Text("CF订阅") },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    OutlinedTextField(
+                        value = url,
+                        onValueChange = { url = it; inputError = null },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !saving,
+                        label = { Text("订阅地址") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = prefix,
+                        onValueChange = { prefix = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !saving,
+                        label = { Text("前缀（可选）") },
+                        singleLine = true
+                    )
+                    Text(
+                        text = if (type == "手机订阅") "由手机拉取，上传到CF保存快照" else "由CF直接请求上游订阅",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    val displayedError = inputError ?: error
+                    if (!displayedError.isNullOrBlank()) {
+                        Text(displayedError, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !saving,
+                    onClick = {
+                        val cleanUrl = url.trim()
+                        if (cleanUrl.isEmpty()) {
+                            inputError = "请填写订阅地址"
+                        } else {
+                            try {
+                                val parsed = URI(cleanUrl)
+                                require(parsed.scheme?.lowercase() in listOf("http", "https"))
+                                require(!parsed.host.isNullOrBlank())
+                                require(parsed.rawUserInfo == null)
+                                onSave(type, cleanUrl, prefix.trim())
+                            } catch (_: Exception) {
+                                inputError = "请输入有效的HTTP或HTTPS订阅链接"
+                            }
+                        }
+                    }
+                ) { Text(if (saving) "保存中…" else "保存") }
+            },
+            dismissButton = {
+                TextButton(enabled = !saving, onClick = onClose) { Text("取消") }
+            }
+        )
+    }
 
     @Composable
     private fun SubscriptionUploaderApp() {
@@ -223,6 +313,8 @@ class MainActivity : ComponentActivity() {
         var message by remember { mutableStateOf("请输入 CF Worker 地址并登录") }
         var loading by remember { mutableStateOf(false) }
         var addOpen by remember { mutableStateOf(false) }
+        var addSaving by remember { mutableStateOf(false) }
+        var addError by remember { mutableStateOf<String?>(null) }
 
         fun reload() {
             if (base.isBlank() || token.isBlank()) { message = "请先登录"; return }
@@ -236,6 +328,55 @@ class MainActivity : ComponentActivity() {
         }
 
         MaterialTheme(colorScheme = darkColors()) {
+            if (addOpen) {
+                AddSubscriptionDialog(
+                    initialType = mode,
+                    saving = addSaving,
+                    error = addError,
+                    onClose = { if (!addSaving) { addOpen = false; addError = null } },
+                    onSave = { type, url, prefix ->
+                        if (!addSaving) {
+                            if (base.isBlank() || token.isBlank()) {
+                                addError = "请先登录"
+                            } else {
+                                val targetType = type
+                                val savedBase = base
+                                val savedToken = token
+                                addSaving = true
+                                addError = null
+                                loading = true
+                                executor.execute {
+                                    try {
+                                        activeBase = savedBase
+                                        activeToken = savedToken
+                                        if (targetType == "手机订阅") addMobile(url, prefix) else addCf(url, prefix)
+                                        // The write succeeded: close the form even if subsequent list refresh fails.
+                                        var refreshed: List<Source>? = null
+                                        try {
+                                            refreshed = if (targetType == "CF订阅") readCfSources() else readMobileSources()
+                                        } catch (_: Exception) { }
+                                        val resultList = refreshed
+                                        runOnUiThread {
+                                            mode = targetType
+                                            sources = resultList ?: emptyList()
+                                            addOpen = false
+                                            addSaving = false
+                                            loading = false
+                                            message = if (resultList != null) "已添加$targetType，已切换到$targetType" else "已添加$targetType，请点击刷新读取列表（KV同步可能有延迟），不要重复添加"
+                                        }
+                                    } catch (_: Exception) {
+                                        runOnUiThread {
+                                            addError = "添加失败，请检查登录状态、网络或重复来源；确认列表后再重试"
+                                            addSaving = false
+                                            loading = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                )
+            }
             Scaffold(
                 contentWindowInsets = WindowInsets.safeDrawing,
                 topBar = { TopAppBar(title = { Row(verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Outlined.CloudUpload, null); Text(" 订阅上传助手", fontWeight = FontWeight.Bold) } }) }
@@ -276,8 +417,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     item { Text(message, color = Color(0xFF9BE7B3)) }
-                    item { Button(onClick={addOpen=true},Modifier.fillMaxWidth()){Text("添加订阅")} }
-                    if(addOpen)item{AddSubscriptionDialog(onClose={addOpen=false},onSave={type,url,prefix->executor.execute{try{activeBase=base;activeToken=token;if(type=="手机上传")addMobile(url,prefix)else addCf(url,prefix);runOnUiThread{message="已添加$type";addOpen=false;reload()}}catch(e:Exception){runOnUiThread{message="添加失败：${e.message}"}}}})}
+                    item { Button(enabled = !loading && !addSaving, onClick={addError=null;addOpen=true},modifier=Modifier.fillMaxWidth()){Text("添加订阅")} }
                     items(sources, key = { it.id }) { source -> SourceCard(source, uaList, onUpload = { ua ->
                         activeBase=base; activeToken=token; loading=true; executor.execute { try { if(source.isCf) { val d=queryCfTraffic(source); runOnUiThread { sources=sources.map { if(it.id==source.id)it.copy(traffic=d)else it }; message="CF流量已刷新";loading=false } } else { val r=uploadMobileBest(source,uaList.lines());val d=readMobileSources();runOnUiThread{sources=d;message=r;loading=false} } }catch(e:Exception){runOnUiThread{message="操作失败：${e.message}";loading=false}} }
                     }, onEdit = { url,prefix -> activeBase=base;activeToken=token;executor.execute{try{if(source.isCf)updateCf(source,url,prefix)else updateMobile(source,url,prefix);reload()}catch(e:Exception){runOnUiThread{message="保存失败：${e.message}"}}} }, onDelete = { activeBase=base;activeToken=token;executor.execute{try{if(source.isCf)deleteCf(source)else deleteMobile(source);reload()}catch(e:Exception){runOnUiThread{message="删除失败：${e.message}"}}} }) }
