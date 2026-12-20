@@ -125,7 +125,66 @@ class MainActivity : ComponentActivity() {
         val yamlNodes = Regex("""(?m)^\s*-\s*(?:\{|name\s*:|type\s*:)""").findAll(decoded).count()
         return links + yamlNodes
     }
-    private fun uploadMobileBest(source: Source, candidates: List<String>): String { var best="";var bestInfo="";var bestUa="";var count=-1;val log=StringBuilder();for(ua in candidates.map{it.trim()}.filter{it.isNotEmpty()}.distinct().take(12)){try{val c=URL(source.url).openConnection() as HttpURLConnection;c.connectTimeout=15000;c.readTimeout=30000;c.setRequestProperty("User-Agent",ua);c.setRequestProperty("Accept","text/plain, text/yaml, application/json, */*");if(c.responseCode!=200){log.append(ua).append("：HTTP ").append(c.responseCode).append('\\n');continue};val body=c.inputStream.bufferedReader().use{it.readText()};val n=estimateNodes(body);log.append(ua).append("：解析 ").append(n).append(" 个节点\\n");if(n>count){count=n;best=body;bestInfo=c.getHeaderField("subscription-userinfo")?:"";bestUa=ua}}catch(e:Exception){log.append(ua).append("：失败\\n")}};if(count<=0)throw Exception("候选UA均未解析到节点\\n$log");val r=api("/api/mobile/upload",JSONObject().put("id",source.id).put("sourceURL",source.url).put("content",best).put("userinfo",bestInfo).put("method","android"));return "采用UA：$bestUa\\n$log${r.optString("message","上传成功")}" }
+    private fun uploadMobileBest(source: Source, candidates: List<String>): String {
+        val uaCandidates = candidates.map { it.trim() }
+            .filter { it.isNotEmpty() }.distinct().take(12)
+            .ifEmpty { listOf("mihomo") }
+        var bestContent: String? = null
+        var bestInfo = ""
+        var bestUa = ""
+        var bestCount = -1
+        val report = StringBuilder()
+        val newline = 10.toChar()
+
+        for (ua in uaCandidates) {
+            var connection: HttpURLConnection? = null
+            try {
+                val current = URL(source.url).openConnection() as HttpURLConnection
+                connection = current
+                current.connectTimeout = 15000
+                current.readTimeout = 30000
+                current.setRequestProperty("User-Agent", ua)
+                current.setRequestProperty("Accept", "text/plain, text/yaml, application/json, */*")
+                val status = current.responseCode
+                if (status != 200) {
+                    report.append(ua).append("：HTTP ").append(status).append(newline)
+                    continue
+                }
+                val body = current.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                if (body.length > 2 * 1024 * 1024) {
+                    report.append(ua).append("：内容超过2MB，已跳过").append(newline)
+                    continue
+                }
+                val count = estimateNodes(body)
+                report.append(ua).append("：估算 ").append(count).append(" 个节点").append(newline)
+                if (count > bestCount) {
+                    bestCount = count
+                    bestContent = body
+                    bestInfo = current.getHeaderField("subscription-userinfo") ?: ""
+                    bestUa = ua
+                }
+            } catch (_: Exception) {
+                report.append(ua).append("：请求或解析失败").append(newline)
+            } finally {
+                connection?.disconnect()
+            }
+        }
+
+        val content = bestContent
+        if (content == null || bestCount <= 0) {
+            throw Exception("候选UA均未解析到节点" + newline + report.toString())
+        }
+        val result = api(
+            "/api/mobile/upload",
+            JSONObject()
+                .put("id", source.id)
+                .put("sourceURL", source.url)
+                .put("content", content)
+                .put("userinfo", bestInfo)
+                .put("method", "android")
+        )
+        return "采用UA：" + bestUa + newline + report.toString() + result.optString("message", "上传成功")
+    }
 
     private fun updateMobile(source: Source, url: String, prefix: String) {
         api("/api/mobile/update", JSONObject().put("id", source.id).put("url", url).put("prefix", prefix))
