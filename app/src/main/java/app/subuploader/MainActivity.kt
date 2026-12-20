@@ -34,6 +34,7 @@ private data class Source(
     val nodeCount: Int,
     val uploadedAt: Long,
     val traffic: JSONObject?,
+    val stored: String = "",
     val isCf: Boolean = false
 )
 
@@ -87,7 +88,7 @@ class MainActivity : ComponentActivity() {
                 val stored = array.optString(i)
                 val wrapped = try { JSONObject(stored) } catch (_: Exception) { JSONObject().put("value", stored) }
                 val value = wrapped.optString("value", stored)
-                add(Source("cf-$i", value, wrapped.optString("prefix", ""), 0, 0, null, true))
+                add(Source("cf-$i", value, wrapped.optString("prefix", ""), 0, 0, null, stored, true))
             }
         }
     }
@@ -122,18 +123,12 @@ class MainActivity : ComponentActivity() {
         api("/api/mobile/delete", JSONObject().put("id", source.id))
     }
 
-    private fun updateCf(source: Source, url: String, prefix: String) {
-        api("/api/delete", JSONObject().put("index", source.id.removePrefix("cf-").toInt()).put("value", source.url))
-        api("/api/add", JSONObject().put("link", url).put("prefix", prefix))
-    }
-
-    private fun deleteCf(source: Source) {
-        api("/api/delete", JSONObject().put("index", source.id.removePrefix("cf-").toInt()).put("value", source.url))
-    }
-
+    private fun currentCfIndex(source: Source): Int { val array=JSONArray(request(activeBase,"/api/list","GET",token=activeToken)); for(i in 0 until array.length()) if(array.optString(i)==source.stored)return i; throw Exception("CF订阅列表已变化，请先刷新") }
+    private fun updateCf(source: Source, url: String, prefix: String) { val index=currentCfIndex(source); api("/api/delete",JSONObject().put("index",index).put("value",source.stored)); api("/api/add",JSONObject().put("link",url).put("prefix",prefix)) }
+    private fun deleteCf(source: Source) { val index=currentCfIndex(source); api("/api/delete",JSONObject().put("index",index).put("value",source.stored)) }
     private fun queryCfTraffic(source: Source): JSONObject {
         return try {
-            api("/api/traffic", JSONObject().put("index", source.id.removePrefix("cf-").toInt()).put("value", source.url))
+            api("/api/traffic", JSONObject().put("index", currentCfIndex(source)).put("value", source.stored))
         } catch (error: Exception) {
             if (error.message?.contains("HTTP 409") == true || error.message?.contains("列表已变化") == true) {
                 throw Exception("CF订阅列表已变化，请点击顶部刷新后再查询")
