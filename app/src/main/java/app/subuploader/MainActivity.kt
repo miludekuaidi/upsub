@@ -79,6 +79,19 @@ class MainActivity : ComponentActivity() {
         return pass
     }
 
+    private fun postMobile(path: String, body: JSONObject): JSONObject = JSONObject(request(base, path, "POST", body.toString(), token))
+
+    private fun updateMobileSource(source: Source, newUrl: String, newPrefix: String) { postMobile("/api/mobile/update", JSONObject().put("id", source.id).put("url", newUrl).put("prefix", newPrefix)) }
+    private fun deleteMobileSource(source: Source) { postMobile("/api/mobile/delete", JSONObject().put("id", source.id)) }
+    private fun fetchAndUploadMobile(source: Source, ua: String): String {
+        val c = URL(source.url).openConnection() as HttpURLConnection
+        c.connectTimeout=15000; c.readTimeout=30000; c.requestMethod="GET"; c.setRequestProperty("User-Agent",ua); c.setRequestProperty("Accept","text/plain, text/yaml, application/json, */*")
+        if(c.responseCode!=200)throw Exception("上游HTTP ${c.responseCode}")
+        val content=c.inputStream.bufferedReader().use{it.readText()}; if(content.length>2*1024*1024)throw Exception("订阅内容超过2MB")
+        val info=c.getHeaderField("subscription-userinfo")?:""
+        return postMobile("/api/mobile/upload",JSONObject().put("id",source.id).put("sourceURL",source.url).put("content",content).put("userinfo",info).put("method","android")).optString("message","上传成功")
+    }
+
     private fun readSources(base: String, token: String): List<Source> {
         val response = JSONObject(request(base, "/api/mobile/list", "GET", token = token))
         val json = response.optJSONArray("sources") ?: throw Exception(response.optString("message", "CF没有返回sources列表"))
@@ -167,14 +180,15 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     item { Text(message, color = Color(0xFF9BE7B3)) }
-                    items(sources, key = { it.id }) { SourceCard(it) }
+                    items(sources, key = { it.id }) { source ->
+                        SourceCard(source, { ua -> loading=true; executor.execute { try { val r=fetchAndUploadMobile(source,ua); val d=readSources(base,token); runOnUiThread { sources=d; message=r; loading=false } } catch(e:Exception){ runOnUiThread { message="上传失败：${e.message}"; loading=false } } } }, { url,prefix -> executor.execute { try { updateMobileSource(source,url,prefix); val d=readSources(base,token); runOnUiThread { sources=d; message="订阅设置已保存" } } catch(e:Exception){ runOnUiThread { message="保存失败：${e.message}" } } } }, { executor.execute { try { deleteMobileSource(source); val d=readSources(base,token); runOnUiThread { sources=d; message="已删除" } } catch(e:Exception){ runOnUiThread { message="删除失败：${e.message}" } } } }) }
                 }
             }
         }
     }
 
     @Composable
-    private fun SourceCard(source: Source) {
+    private fun SourceCard(source: Source, onUpload: (String)->Unit, onEdit: (String,String)->Unit, onDelete: ()->Unit) {
         val total = source.traffic?.optDouble("total", 0.0) ?: 0.0
         val used = source.traffic?.optDouble("used", 0.0) ?: 0.0
         val progress = if (total > 0) (used / total).coerceIn(0.0, 1.0).toFloat() else 0f
@@ -189,9 +203,11 @@ class MainActivity : ComponentActivity() {
                     if (total > 0) Text("${(progress * 100).toInt()}%", color = Color(0xFFF2A9D1), fontWeight = FontWeight.Bold)
                 }
                 if (total > 0) Text("剩余：${formatBytes(total - used)}", color = Color(0xFFB4BDCA))
-                Button(onClick = {}, Modifier.fillMaxWidth()) { Icon(Icons.Outlined.CloudUpload, null); Text(" 拉取并上传") }
-                OutlinedButton(onClick = {}, Modifier.fillMaxWidth()) { Text("修改地址 / 前缀") }
-                Button(onClick = {}, Modifier.fillMaxWidth()) { Text("删除") }
+                var editing by remember(source.id) { mutableStateOf(false) }
+                Button(onClick = { onUpload("mihomo") }, Modifier.fillMaxWidth()) { Icon(Icons.Outlined.CloudUpload, null); Text(" 拉取并上传") }
+                OutlinedButton(onClick = { editing=!editing }, Modifier.fillMaxWidth()) { Text("修改地址 / 前缀") }
+                if(editing){ var newUrl by remember(source.url){mutableStateOf(source.url)}; var newPrefix by remember(source.prefix){mutableStateOf(source.prefix)}; OutlinedTextField(newUrl,{newUrl=it},Modifier.fillMaxWidth(),label={Text("订阅地址")},singleLine=true); OutlinedTextField(newPrefix,{newPrefix=it},Modifier.fillMaxWidth(),label={Text("前缀")},singleLine=true); Button(onClick={onEdit(newUrl,newPrefix);editing=false},Modifier.fillMaxWidth()){Text("保存订阅")} }
+                Button(onClick = onDelete, Modifier.fillMaxWidth()) { Text("删除") }
             }
         }
     }
