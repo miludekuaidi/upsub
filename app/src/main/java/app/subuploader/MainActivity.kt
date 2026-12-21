@@ -37,7 +37,8 @@ private data class Source(
     val uploadedAt: Long,
     val traffic: JSONObject?,
     val stored: String = "",
-    val isCf: Boolean = false
+    val isCf: Boolean = false,
+    val queryTime: Long = 0L
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -92,7 +93,8 @@ class MainActivity : ComponentActivity() {
                 val stored = array.optString(i)
                 val wrapped = try { JSONObject(stored) } catch (_: Exception) { JSONObject().put("value", stored) }
                 val value = wrapped.optString("value", stored)
-                add(Source("cf-$i", value, wrapped.optString("prefix", ""), 0, 0, null, stored, true))
+                val cached = prefs.getString("cf-cache:$i", null)?.let { try { JSONObject(it) } catch (_: Exception) { null } }
+                add(Source("cf-$i", value, wrapped.optString("prefix", ""), 0, 0, cached?.optJSONObject("traffic"), stored, true, cached?.optLong("time") ?: 0L))
             }
         }
     }
@@ -203,6 +205,10 @@ class MainActivity : ComponentActivity() {
     private fun deleteCf(source: Source) { val index=currentCfIndex(source); api("/api/delete",JSONObject().put("index",index).put("value",source.stored)) }
     private fun queryCfTraffic(source: Source): JSONObject {
         return try {
+            val result = api("/api/traffic", JSONObject().put("index", currentCfIndex(source)).put("value", source.stored))
+            prefs.edit().putString("cf-cache:${source.id.removePrefix("cf-")}", JSONObject().put("traffic", result).put("time", System.currentTimeMillis()).toString()).apply()
+            result
+        try {
             api("/api/traffic", JSONObject().put("index", currentCfIndex(source)).put("value", source.stored))
         } catch (error: Exception) {
             if (error.message?.contains("HTTP 409") == true || error.message?.contains("列表已变化") == true) {
@@ -470,7 +476,7 @@ class MainActivity : ComponentActivity() {
         val host=try{URI(source.url).host?:source.url}catch(_:Exception){source.url};var editing by remember(source.id){mutableStateOf(false)};var confirming by remember(source.id){mutableStateOf(false)}
         if(confirming)AlertDialog(onDismissRequest={confirming=false},title={Text("删除订阅")},text={Text("确定从聚合中删除这个订阅来源？")},confirmButton={TextButton(onClick={confirming=false;onDelete()}){Text("删除")}},dismissButton={TextButton(onClick={confirming=false}){Text("取消")}})
         Card(colors=CardDefaults.cardColors(containerColor=Color(0xFF172235))){Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
-            Text("${source.prefix} · $host",fontWeight=FontWeight.Bold);Text(if(source.isCf)"CF订阅" else "快照节点：${source.nodeCount} · 上传时间：${if(source.uploadedAt>0)java.text.SimpleDateFormat("yyyy年MM月dd日 HH:mm:ss",java.util.Locale.CHINA).format(java.util.Date(source.uploadedAt))else"尚未上传"}",color=Color(0xFFB4BDCA));LinearProgressIndicator({progress},Modifier.fillMaxWidth(),color=Color(0xFF35D4C2),trackColor=Color(0xFF465267));Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Text(if(total>0)"${formatBytes(used)} / ${formatBytes(total)}"else"尚未查询流量");if(total>0)Text("${(progress*100).toInt()}%",color=Color(0xFFF2A9D1),fontWeight=FontWeight.Bold)};if(total>0)Text("剩余：${formatBytes(total-used)}",color=Color(0xFFB4BDCA))
+            Text("${source.prefix} · $host",fontWeight=FontWeight.Bold);Text(if(source.isCf)"CF订阅 · 查询时间：${if(source.queryTime>0)java.text.SimpleDateFormat("yyyy年MM月dd日 HH:mm:ss",java.util.Locale.CHINA).format(java.util.Date(source.queryTime))else"尚未查询"}" else "快照节点：${source.nodeCount} · 上传时间：${if(source.uploadedAt>0)java.text.SimpleDateFormat("yyyy年MM月dd日 HH:mm:ss",java.util.Locale.CHINA).format(java.util.Date(source.uploadedAt))else"尚未上传"}",color=Color(0xFFB4BDCA));LinearProgressIndicator({progress},Modifier.fillMaxWidth(),color=Color(0xFF35D4C2),trackColor=Color(0xFF465267));Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Text(if(total>0)"${formatBytes(used)} / ${formatBytes(total)}"else"尚未查询流量");if(total>0)Text("${(progress*100).toInt()}%",color=Color(0xFFF2A9D1),fontWeight=FontWeight.Bold)};if(total>0)Text("剩余：${formatBytes(total-used)}",color=Color(0xFFB4BDCA))
             Button(onClick={onUpload(uaList.lines().firstOrNull{it.isNotBlank()}?:"mihomo")},Modifier.fillMaxWidth()){Icon(if(source.isCf)Icons.Outlined.Refresh else Icons.Outlined.CloudUpload,null);Text(if(source.isCf)" 刷新CF流量"else" 拉取并上传")};OutlinedButton(onClick={editing=!editing},Modifier.fillMaxWidth()){Text("修改地址 / 前缀")};if(editing){var u by remember(source.url){mutableStateOf(source.url)};var p by remember(source.prefix){mutableStateOf(source.prefix)};OutlinedTextField(u,{u=it},Modifier.fillMaxWidth(),label={Text("订阅地址")},singleLine=true);OutlinedTextField(p,{p=it},Modifier.fillMaxWidth(),label={Text("前缀")},singleLine=true);Button(onClick={onEdit(u,p);editing=false},Modifier.fillMaxWidth()){Text("保存订阅")}};Button(onClick={confirming=true},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Color(0xFF7A304B))){Text("删除")}
         }}
     }
