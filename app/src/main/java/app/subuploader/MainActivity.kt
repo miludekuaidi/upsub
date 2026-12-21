@@ -204,16 +204,12 @@ class MainActivity : ComponentActivity() {
     private fun updateCf(source: Source, url: String, prefix: String) { val index=currentCfIndex(source); api("/api/delete",JSONObject().put("index",index).put("value",source.stored)); api("/api/add",JSONObject().put("link",url).put("prefix",prefix)) }
     private fun deleteCf(source: Source) { val index=currentCfIndex(source); api("/api/delete",JSONObject().put("index",index).put("value",source.stored)) }
     private fun queryCfTraffic(source: Source): JSONObject {
-        return try {
+        try {
             val result = api("/api/traffic", JSONObject().put("index", currentCfIndex(source)).put("value", source.stored))
             prefs.edit().putString("cf-cache:${source.id.removePrefix("cf-")}", JSONObject().put("traffic", result).put("time", System.currentTimeMillis()).toString()).apply()
-            result
-        try {
-            api("/api/traffic", JSONObject().put("index", currentCfIndex(source)).put("value", source.stored))
+            return result
         } catch (error: Exception) {
-            if (error.message?.contains("HTTP 409") == true || error.message?.contains("列表已变化") == true) {
-                throw Exception("CF订阅列表已变化，请点击顶部刷新后再查询")
-            }
+            if (error.message?.contains("HTTP 409") == true || error.message?.contains("列表已变化") == true) throw Exception("CF订阅列表已变化，请点击顶部刷新后再查询")
             throw error
         }
     }
