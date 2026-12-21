@@ -12,6 +12,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -306,6 +308,7 @@ class MainActivity : ComponentActivity() {
         var base by remember { mutableStateOf(prefs.getString("base", "") ?: "") }
         var username by remember { mutableStateOf(prefs.getString("username", "") ?: "") }
         var password by remember { mutableStateOf("") }
+        var passwordVisible by remember { mutableStateOf(false) }
         var token by remember { mutableStateOf(prefs.getString("token", "") ?: "") }
         var mode by remember { mutableStateOf("手机订阅") }
         var sources by remember { mutableStateOf(emptyList<Source>()) }
@@ -388,7 +391,19 @@ class MainActivity : ComponentActivity() {
                                 Text("CF / 手机订阅管理", color = Color(0xFFB4BDCA))
                                 OutlinedTextField(base, { base = it }, Modifier.fillMaxWidth(), label = { Text("CF管理地址") }, singleLine = true)
                                 OutlinedTextField(username, { username = it }, Modifier.fillMaxWidth(), label = { Text("用户名") }, singleLine = true)
-                                OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("密码") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                                OutlinedTextField(
+                                    value = password,
+                                    onValueChange = { password = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    label = { Text("密码") },
+                                    visualTransformation = if (passwordVisible) androidx.compose.ui.text.input.VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                                            Icon(if (passwordVisible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility, contentDescription = if (passwordVisible) "隐藏密码" else "显示密码")
+                                        }
+                                    },
+                                    singleLine = true
+                                )
                                 OutlinedTextField(uaList, { uaList = it; prefs.edit().putString("uas", it).apply() }, Modifier.fillMaxWidth(), label = { Text("候选UA，每行一个") }, minLines = 3)
                                 Button(onClick = {
                                     if (base.isBlank() || username.isBlank() || password.isBlank()) { message = "请填写地址、用户名和密码"; return@Button }
