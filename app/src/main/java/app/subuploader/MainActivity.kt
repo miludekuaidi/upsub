@@ -318,6 +318,8 @@ class MainActivity : ComponentActivity() {
         var addOpen by remember { mutableStateOf(false) }
         var addSaving by remember { mutableStateOf(false) }
         var addError by remember { mutableStateOf<String?>(null) }
+        var configVisible by remember { mutableStateOf(token.isBlank()) }
+        var autoRestored by remember { mutableStateOf(false) }
 
         fun reload() {
             if (base.isBlank() || token.isBlank()) { message = "请先登录"; return }
@@ -330,6 +332,22 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        LaunchedEffect(Unit) {
+            if (!autoRestored && base.isNotBlank() && token.isNotBlank()) {
+                autoRestored = true
+                activeBase = base
+                activeToken = token
+                loading = true
+                executor.execute {
+                    try {
+                        val data = readMobileSources()
+                        runOnUiThread { sources = data; message = "已自动恢复登录，读取 ${data.size} 个手机来源"; loading = false }
+                    } catch (e: Exception) {
+                        runOnUiThread { token = ""; configVisible = true; message = "登录已失效，请重新登录"; loading = false }
+                    }
+                }
+            }
+        }
         MaterialTheme(colorScheme = darkColors()) {
             if (addOpen) {
                 AddSubscriptionDialog(
@@ -386,6 +404,11 @@ class MainActivity : ComponentActivity() {
             ) { padding ->
                 LazyColumn(Modifier.fillMaxSize().background(Color(0xFF0B1220)).padding(padding), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     item {
+                        OutlinedButton(onClick = { configVisible = !configVisible }, Modifier.fillMaxWidth()) {
+                            Text(if (configVisible) "隐藏登录配置" else "显示登录配置")
+                        }
+                    }
+                    if (configVisible) item {
                         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
                             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text("CF / 手机订阅管理", color = Color(0xFFB4BDCA))
@@ -418,7 +441,7 @@ class MainActivity : ComponentActivity() {
                                             prefs.edit().putString("base", base).putString("username", username).putString("token", cookie).apply()
                                             activeBase = base; activeToken = cookie; token = cookie
                                             val data = readMobileSources()
-                                            runOnUiThread { sources = data; mode = "手机订阅"; message = "登录成功，已读取 ${data.size} 个手机来源"; loading = false }
+                                            runOnUiThread { sources = data; mode = "手机订阅"; configVisible = false; message = "登录成功，已读取 ${data.size} 个手机来源"; loading = false }
                                         } catch (e: Exception) { runOnUiThread { message = "登录失败：${e.message}"; loading = false } }
                                     }
                                 }, Modifier.fillMaxWidth()) { Text(if (loading) "处理中…" else "登录") }
