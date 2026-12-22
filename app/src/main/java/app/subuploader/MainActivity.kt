@@ -299,6 +299,7 @@ class MainActivity : ComponentActivity() {
     private fun currentCfIndex(source: Source): Int { val array=JSONArray(request(activeBase,"/api/list","GET",token=activeToken)); for(i in 0 until array.length()) if(array.optString(i)==source.stored)return i; throw Exception("CF订阅列表已变化，请先刷新") }
     private fun updateCf(source: Source, url: String, prefix: String) { val index=currentCfIndex(source); api("/api/delete",JSONObject().put("index",index).put("value",source.stored)); api("/api/add",JSONObject().put("link",url).put("prefix",prefix)) }
     private fun deleteCf(source: Source) { val index=currentCfIndex(source); api("/api/delete",JSONObject().put("index",index).put("value",source.stored)) }
+    private fun queryCfNodeCount(source: Source): Int { return try { api("/api/source-log", JSONObject().put("index", currentCfIndex(source)).put("value", source.stored).put("refresh", false)).optJSONObject("log")?.optInt("converted", source.nodeCount) ?: source.nodeCount } catch (_: Exception) { source.nodeCount } }
     private fun queryCfTraffic(source: Source): JSONObject {
         val result = api("/api/traffic", JSONObject().put("index", currentCfIndex(source)).put("value", source.stored))
         check(completeFlow(result)) { "上游未提供完整流量，已保留上次缓存" }
@@ -624,8 +625,9 @@ class MainActivity : ComponentActivity() {
                                         if (source.isCf) {
                                             val flow = queryCfTraffic(source)
                                             runOnUiThread {
-                                                if (mode == requestedMode) sources = sources.map { if (it.stored == source.stored) it.copy(traffic = flow, queryTime = flowTime(flow)) else it }
-                                                message = "CF流量已更新并保存缓存"
+                                                val count = queryCfNodeCount(source)
+                                                if (mode == requestedMode) sources = sources.map { if (it.stored == source.stored) it.copy(traffic = flow, queryTime = flowTime(flow), nodeCount = count) else it }
+                                                message = "CF流量和节点数已更新并保存缓存"
                                             }
                                         } else {
                                             val result = uploadMobileBest(source, candidates)
@@ -690,10 +692,10 @@ class MainActivity : ComponentActivity() {
             )
         }
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
-            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(if (source.isCf) "${source.prefix} · ${source.nodeCount} 个节点" else listOf(source.prefix, host).filter { it.isNotBlank() }.joinToString(" · "), fontWeight = FontWeight.Bold)
+            Column(Modifier.padding(14.dp).clickable(onClick = refresh), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(if (source.isCf) if (source.prefix.isBlank()) "${source.nodeCount} 个节点" else source.prefix else if (source.prefix.isBlank()) host else source.prefix, fontWeight = FontWeight.Bold)
                 Text(
-                    if (source.isCf) "查询时间：${if (source.queryTime > 0) chineseTime(source.queryTime) else "尚未查询（点击卡片更新）"}"
+                    if (source.isCf) "节点：${source.nodeCount} · 查询时间：${if (source.queryTime > 0) chineseTime(source.queryTime) else "尚未查询（点击卡片更新）"}"
                     else "快照节点：${source.nodeCount} · 上传时间：${if (source.uploadedAt > 0) chineseTime(source.uploadedAt) else "尚未上传"}",
                     color = Color(0xFFB4BDCA), style = MaterialTheme.typography.bodySmall
                 )
@@ -713,10 +715,6 @@ class MainActivity : ComponentActivity() {
                     val expiry = source.traffic?.optLong("expire", 0L) ?: 0L
                     Text("到期时间：${if (expiry > 0 && expiry <= Long.MAX_VALUE / 1000) chineseTime(expiry * 1000) else "上游未提供明确时间"}", style = MaterialTheme.typography.bodySmall)
                     if (source.isCf) Text("点击流量区域更新；切换列表仅显示缓存", style = MaterialTheme.typography.bodySmall, color = Color(0xFFB4BDCA))
-                }
-                Button(onClick = refresh, modifier = Modifier.fillMaxWidth()) {
-                    Icon(if (source.isCf) Icons.Outlined.Refresh else Icons.Outlined.CloudUpload, null)
-                    Text(if (source.isCf) " 刷新CF流量" else " 拉取并上传")
                 }
                 OutlinedButton(onClick = { editing = !editing }, modifier = Modifier.fillMaxWidth()) { Text("修改地址 / 前缀") }
                 if (editing) {
