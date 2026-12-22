@@ -133,12 +133,11 @@ class MainActivity : ComponentActivity() {
         return total.isFinite() && total > 0 && used.isFinite() && used >= 0
     }
 
-    private val cfCacheMaxAge = 15 * 60 * 1000L
+    // CF cache stays visible until the user explicitly refreshes the card.
     private fun readCfCache(value: String): JSONObject? {
         return try {
             val raw = prefs.getString(cfCacheKey(value), null) ?: return null
-            val cache = JSONObject(raw)
-            if (System.currentTimeMillis() - cache.optLong("time", 0L) > cfCacheMaxAge) null else cache
+            JSONObject(raw)
         } catch (_: Exception) { null }
     }
     private fun clearCfCache() {
