@@ -413,7 +413,18 @@ class MainActivity : ComponentActivity() {
             activeBase = server; activeToken = cookie; loading = true
             executor.execute {
                 try {
-                    val data = if (requestedMode == "CF订阅") readCfSources() else readMobileSources()
+                    if (requestedMode == "手机订阅") {
+                        val current = readMobileSources()
+                        var ok = 0
+                        var failed = 0
+                        for (source in current) {
+                            try { uploadMobileBest(source, uaList.lines()); ok++ } catch (_: Exception) { failed++ }
+                        }
+                        val latest = readMobileSources()
+                        runOnUiThread { sources = latest; message = "手机订阅刷新完成：成功 $ok，失败 $failed"; loading = false }
+                        return@execute
+                    }
+                    val data = readCfSources()
                     runOnUiThread { if (mode == requestedMode) sources = data }
                     var successes = 0
                     var failures = 0
