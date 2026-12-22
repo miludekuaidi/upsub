@@ -6,6 +6,7 @@ import android.graphics.Color as AndroidColor
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -55,6 +56,87 @@ class MainActivity : ComponentActivity() {
         setContent { SubscriptionUploaderApp() }
     }
 
+    private fun normalizedBase(value: String): String {
+        val uri = URI(value.trim())
+        require(uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()) { "CF管理地址必须为HTTPS" }
+        require(uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null && (uri.path.isNullOrEmpty() || uri.path == "/")) { "请填写CF根地址，不带路径或参数" }
+        return "https://" + uri.rawAuthority
+    }
+
+    private fun secureKey(): javax.crypto.SecretKey {
+        val store = java.security.KeyStore.getInstance("AndroidKeyStore")
+        store.load(null)
+        val alias = "compose-login-v1"
+        if (!store.containsAlias(alias)) {
+            val generator = javax.crypto.KeyGenerator.getInstance(android.security.keystore.KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            generator.init(android.security.keystore.KeyGenParameterSpec.Builder(alias, android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE).build())
+            generator.generateKey()
+        }
+        return store.getKey(alias, null) as javax.crypto.SecretKey
+    }
+
+    private fun writeCredentials(server: String, user: String, pass: String, cookie: String) {
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, secureKey())
+        val data = JSONObject().put("base", server).put("user", user).put("password", pass).put("token", cookie).toString()
+        val encrypted = android.util.Base64.encodeToString(cipher.doFinal(data.toByteArray(Charsets.UTF_8)), android.util.Base64.NO_WRAP)
+        val iv = android.util.Base64.encodeToString(cipher.iv, android.util.Base64.NO_WRAP)
+        check(prefs.edit().putString("credentials-v1", encrypted).putString("credentials-iv-v1", iv)
+            .putString("base", server).putString("username", user).remove("token").commit()) { "登录成功，但无法保存凭据" }
+    }
+
+    private fun readCredentials(): JSONObject? = try {
+        val saved = prefs.getString("credentials-v1", null)
+        if (saved == null) null else {
+            val iv = prefs.getString("credentials-iv-v1", null) ?: error("Missing IV")
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, secureKey(), javax.crypto.spec.GCMParameterSpec(128, android.util.Base64.decode(iv, android.util.Base64.DEFAULT)))
+            JSONObject(String(cipher.doFinal(android.util.Base64.decode(saved, android.util.Base64.DEFAULT)), Charsets.UTF_8))
+        }
+    } catch (_: Exception) { null }
+
+    private fun openSession(server: String, user: String, pass: String): String {
+        val connection = URL(server + "/login").openConnection() as HttpURLConnection
+        try {
+            connection.connectTimeout = 15000
+            connection.readTimeout = 20000
+            connection.instanceFollowRedirects = false
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json;charset=utf-8")
+            connection.outputStream.use { it.write(JSONObject().put("username", user).put("password", pass).toString().toByteArray(Charsets.UTF_8)) }
+            val code = connection.responseCode
+            if (code != 200) throw Exception("登录失败：HTTP $code")
+            val result = JSONObject(connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+            check(result.optBoolean("ok")) { "用户名或密码错误" }
+            val header = connection.getHeaderField("Set-Cookie") ?: error("登录响应缺少Cookie")
+            val pair = header.split(';').firstOrNull { it.trim().startsWith("token=") } ?: error("登录响应缺少token")
+            return pair.trim().removePrefix("token=").also { check(it.isNotBlank()) { "登录Cookie为空" } }
+        } finally { connection.disconnect() }
+    }
+
+    private fun cfCacheKey(value: String): String {
+        val identity = activeBase.trimEnd('/') + 0.toChar() + prefs.getString("username", "") + 0.toChar() + value
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
+        return "cf-traffic-v2:" + digest.joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+    }
+
+    private fun completeFlow(data: JSONObject?): Boolean {
+        if (data == null || data.isNull("total") || data.isNull("used")) return false
+        val total = data.optDouble("total", Double.NaN)
+        val used = data.optDouble("used", Double.NaN)
+        return total.isFinite() && total > 0 && used.isFinite() && used >= 0
+    }
+
+    private fun readCfCache(value: String): JSONObject? = try {
+        prefs.getString(cfCacheKey(value), null)?.let { JSONObject(it) }
+    } catch (_: Exception) { null }
+
+    private fun flowTime(data: JSONObject): Long = data.optLong("checkedAt", 0L).takeIf { it > 0 } ?: System.currentTimeMillis()
+    private fun chineseTime(time: Long): String = if (time > 0) java.text.SimpleDateFormat("yyyy年MM月dd日 ahh:mm:ss", java.util.Locale.CHINA).format(java.util.Date(time)) else "尚未查询"
+
     private fun request(base: String, path: String, method: String, body: String? = null, token: String = ""): String {
         val connection = URL(base.trimEnd('/') + path).openConnection() as HttpURLConnection
         connection.connectTimeout = 15000
@@ -93,7 +175,7 @@ class MainActivity : ComponentActivity() {
                 val stored = array.optString(i)
                 val wrapped = try { JSONObject(stored) } catch (_: Exception) { JSONObject().put("value", stored) }
                 val value = wrapped.optString("value", stored)
-                val cached = prefs.getString("cf-cache:$i", null)?.let { try { JSONObject(it) } catch (_: Exception) { null } }
+                val cached = readCfCache(value)
                 add(Source("cf-$i", value, wrapped.optString("prefix", ""), 0, 0, cached?.optJSONObject("traffic"), stored, true, cached?.optLong("time") ?: 0L))
             }
         }
@@ -204,14 +286,12 @@ class MainActivity : ComponentActivity() {
     private fun updateCf(source: Source, url: String, prefix: String) { val index=currentCfIndex(source); api("/api/delete",JSONObject().put("index",index).put("value",source.stored)); api("/api/add",JSONObject().put("link",url).put("prefix",prefix)) }
     private fun deleteCf(source: Source) { val index=currentCfIndex(source); api("/api/delete",JSONObject().put("index",index).put("value",source.stored)) }
     private fun queryCfTraffic(source: Source): JSONObject {
-        try {
-            val result = api("/api/traffic", JSONObject().put("index", currentCfIndex(source)).put("value", source.stored))
-            prefs.edit().putString("cf-cache:${source.id.removePrefix("cf-")}", JSONObject().put("traffic", result).put("time", System.currentTimeMillis()).toString()).apply()
-            return result
-        } catch (error: Exception) {
-            if (error.message?.contains("HTTP 409") == true || error.message?.contains("列表已变化") == true) throw Exception("CF订阅列表已变化，请点击顶部刷新后再查询")
-            throw error
-        }
+        val result = api("/api/traffic", JSONObject().put("index", currentCfIndex(source)).put("value", source.stored))
+        check(completeFlow(result)) { "上游未提供完整流量，已保留上次缓存" }
+        val time = flowTime(result)
+        result.put("checkedAt", time)
+        prefs.edit().putString(cfCacheKey(source.url), JSONObject().put("traffic", result).put("time", time).toString()).apply()
+        return result
     }
 
     @Composable
@@ -309,9 +389,10 @@ class MainActivity : ComponentActivity() {
     private fun SubscriptionUploaderApp() {
         var base by remember { mutableStateOf(prefs.getString("base", "") ?: "") }
         var username by remember { mutableStateOf(prefs.getString("username", "") ?: "") }
-        var password by remember { mutableStateOf("") }
+        val savedCredentials = remember { readCredentials() }
+        var password by remember { mutableStateOf(savedCredentials?.optString("password", "") ?: "") }
         var passwordVisible by remember { mutableStateOf(false) }
-        var token by remember { mutableStateOf(prefs.getString("token", "") ?: "") }
+        var token by remember { mutableStateOf(savedCredentials?.optString("token", "") ?: prefs.getString("token", "") ?: "") }
         var mode by remember { mutableStateOf("手机订阅") }
         var sources by remember { mutableStateOf(emptyList<Source>()) }
         var uaList by remember { mutableStateOf(prefs.getString("uas", "mihomo\nclash-verge/v2.3.5\nclash.meta\nclash") ?: "mihomo") }
@@ -323,14 +404,40 @@ class MainActivity : ComponentActivity() {
         var configVisible by remember { mutableStateOf(token.isBlank()) }
         var autoRestored by remember { mutableStateOf(false) }
 
-        fun reload() {
+        fun reload(refreshTraffic: Boolean = false) {
+            if (loading || addSaving) return
             if (base.isBlank() || token.isBlank()) { message = "请先登录"; return }
-            activeBase = base; activeToken = token; loading = true
+            val requestedMode = mode
+            val server = base
+            val cookie = token
+            activeBase = server; activeToken = cookie; loading = true
             executor.execute {
                 try {
-                    val data = if (mode == "CF订阅") readCfSources() else readMobileSources()
-                    runOnUiThread { sources = data; message = "已刷新$mode"; loading = false }
-                } catch (e: Exception) { runOnUiThread { message = "刷新失败：${e.message}"; loading = false } }
+                    val data = if (requestedMode == "CF订阅") readCfSources() else readMobileSources()
+                    runOnUiThread { if (mode == requestedMode) sources = data }
+                    var successes = 0
+                    var failures = 0
+                    val results = if (refreshTraffic && requestedMode == "CF订阅") {
+                        data.map { source ->
+                            if (!source.url.startsWith("https://") && !source.url.startsWith("http://")) source else {
+                                try {
+                                    val traffic = queryCfTraffic(source)
+                                    successes++
+                                    val updated = source.copy(traffic = traffic, queryTime = flowTime(traffic))
+                                    runOnUiThread { if (mode == requestedMode) sources = sources.map { if (it.stored == source.stored) updated else it } }
+                                    updated
+                                } catch (_: Exception) { failures++; source }
+                            }
+                        }
+                    } else data
+                    runOnUiThread {
+                        if (mode == requestedMode) {
+                            sources = results
+                            message = if (refreshTraffic && requestedMode == "CF订阅") "CF流量更新：成功 $successes，失败 $failures；失败保留原缓存" else "已切换到$requestedMode"
+                        }
+                        loading = false
+                    }
+                } catch (_: Exception) { runOnUiThread { message = "读取失败，保留现有卡片与缓存"; loading = false } }
             }
         }
 
@@ -345,7 +452,20 @@ class MainActivity : ComponentActivity() {
                         val data = readMobileSources()
                         runOnUiThread { sources = data; message = "已自动恢复登录，读取 ${data.size} 个手机来源"; loading = false }
                     } catch (e: Exception) {
-                        runOnUiThread { token = ""; configVisible = true; message = "登录已失效，请重新登录"; loading = false }
+                        if (e.message?.contains("HTTP 401") == true && password.isNotBlank()) {
+                            try {
+                                val server = normalizedBase(base)
+                                val cookie = openSession(server, username, password)
+                                writeCredentials(server, username, password, cookie)
+                                activeBase = server; activeToken = cookie
+                                val data = readMobileSources()
+                                runOnUiThread { base = server; token = cookie; sources = data; configVisible = false; message = "已自动续期登录"; loading = false }
+                            } catch (_: Exception) {
+                                runOnUiThread { configVisible = true; message = "自动续期失败，请检查登录信息"; loading = false }
+                            }
+                        } else {
+                            runOnUiThread { message = "暂时无法读取来源，未清除保存的登录状态"; loading = false }
+                        }
                     }
                 }
             }
@@ -435,13 +555,12 @@ class MainActivity : ComponentActivity() {
                                     loading = true
                                     executor.execute {
                                         try {
-                                            val connection = URL(base.trimEnd('/') + "/login").openConnection() as HttpURLConnection
-                                            connection.requestMethod = "POST"; connection.doOutput = true; connection.instanceFollowRedirects = false
-                                            connection.setRequestProperty("Content-Type", "application/json;charset=utf-8")
-                                            connection.outputStream.use { it.write(JSONObject().put("username", username).put("password", password).toString().toByteArray()) }
-                                            val cookie = connection.getHeaderField("Set-Cookie")?.substringAfter("token=")?.substringBefore(';') ?: throw Exception("登录响应没有Cookie")
-                                            prefs.edit().putString("base", base).putString("username", username).putString("token", cookie).apply()
-                                            activeBase = base; activeToken = cookie; token = cookie
+                                            val server = normalizedBase(base)
+                                            val cookie = openSession(server, username, password)
+                                            writeCredentials(server, username, password, cookie)
+                                            activeBase = server
+                                            activeToken = cookie
+                                            runOnUiThread { base = server; token = cookie }
                                             val data = readMobileSources()
                                             runOnUiThread { sources = data; mode = "手机订阅"; configVisible = false; message = "登录成功，已读取 ${data.size} 个手机来源"; loading = false }
                                         } catch (e: Exception) { runOnUiThread { message = "登录失败：${e.message}"; loading = false } }
@@ -452,29 +571,129 @@ class MainActivity : ComponentActivity() {
                     }
                     item {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { mode = if (mode == "手机订阅") "CF订阅" else "手机订阅"; reload() }, Modifier.weight(1f)) { Text("管理${if (mode == "手机订阅") "CF订阅" else "手机订阅"}") }
-                            OutlinedButton(onClick = { reload() }, Modifier.weight(1f)) { Icon(Icons.Outlined.Refresh, null); Text(" 刷新") }
+                            OutlinedButton(enabled = !loading && !addSaving, onClick = { mode = if (mode == "手机订阅") "CF订阅" else "手机订阅"; reload() }, Modifier.weight(1f)) { Text("管理${if (mode == "手机订阅") "CF订阅" else "手机订阅"}") }
+                            OutlinedButton(enabled = !loading && !addSaving, onClick = { reload(refreshTraffic = true) }, Modifier.weight(1f)) { Icon(Icons.Outlined.Refresh, null); Text(" 刷新") }
                         }
                     }
                     item { Text(message, color = Color(0xFF9BE7B3)) }
                     item { Button(enabled = !loading && !addSaving, onClick={addError=null;addOpen=true},modifier=Modifier.fillMaxWidth()){Text("添加订阅")} }
-                    items(sources, key = { it.id }) { source -> SourceCard(source, uaList, onUpload = { ua ->
-                        activeBase=base; activeToken=token; loading=true; executor.execute { try { if(source.isCf) { val d=queryCfTraffic(source); runOnUiThread { sources=sources.map { if(it.id==source.id)it.copy(traffic=d)else it }; message="CF流量已刷新";loading=false } } else { val r=uploadMobileBest(source,uaList.lines());val d=readMobileSources();runOnUiThread{sources=d;message=r;loading=false} } }catch(e:Exception){runOnUiThread{message="操作失败：${e.message}";loading=false}} }
-                    }, onEdit = { url,prefix -> activeBase=base;activeToken=token;executor.execute{try{if(source.isCf)updateCf(source,url,prefix)else updateMobile(source,url,prefix);reload()}catch(e:Exception){runOnUiThread{message="保存失败：${e.message}"}}} }, onDelete = { activeBase=base;activeToken=token;executor.execute{try{if(source.isCf)deleteCf(source)else deleteMobile(source);reload()}catch(e:Exception){runOnUiThread{message="删除失败：${e.message}"}}} }) }
+                    items(sources, key = { it.id }) { source ->
+                        SourceCard(source, uaList, onUpload = {
+                            if (!loading && !addSaving) {
+                                activeBase = base; activeToken = token
+                                val candidates = uaList.lines()
+                                val requestedMode = mode
+                                loading = true
+                                executor.execute {
+                                    try {
+                                        if (source.isCf) {
+                                            val flow = queryCfTraffic(source)
+                                            runOnUiThread {
+                                                if (mode == requestedMode) sources = sources.map { if (it.stored == source.stored) it.copy(traffic = flow, queryTime = flowTime(flow)) else it }
+                                                message = "CF流量已更新并保存缓存"
+                                            }
+                                        } else {
+                                            val result = uploadMobileBest(source, candidates)
+                                            val data = readMobileSources()
+                                            runOnUiThread { if (mode == requestedMode) sources = data; message = result }
+                                        }
+                                    } catch (_: Exception) {
+                                        runOnUiThread { message = "更新失败，已保留上次数据；请检查网络及上游流量信息" }
+                                    } finally { runOnUiThread { loading = false } }
+                                }
+                            }
+                        }, onEdit = { url, prefix ->
+                            if (!loading && !addSaving) {
+                                activeBase = base; activeToken = token; loading = true
+                                executor.execute {
+                                    try {
+                                        if (source.isCf) updateCf(source, url, prefix) else updateMobile(source, url, prefix)
+                                        runOnUiThread { loading = false; reload() }
+                                    } catch (_: Exception) { runOnUiThread { loading = false; message = "保存失败，请刷新列表后核对" } }
+                                }
+                            }
+                        }, onDelete = {
+                            if (!loading && !addSaving) {
+                                activeBase = base; activeToken = token; loading = true
+                                executor.execute {
+                                    try {
+                                        if (source.isCf) deleteCf(source) else deleteMobile(source)
+                                        runOnUiThread { loading = false; reload() }
+                                    } catch (_: Exception) { runOnUiThread { loading = false; message = "删除失败，请刷新列表后核对" } }
+                                }
+                            }
+                        })
+                    }
                 }
             }
         }
     }
 
     @Composable
-    private fun SourceCard(source: Source, uaList: String, onUpload: (String)->Unit, onEdit: (String,String)->Unit, onDelete: ()->Unit) {
-        val total=source.traffic?.optDouble("total",0.0)?:0.0;val used=source.traffic?.optDouble("used",0.0)?:0.0;val progress=if(total>0)(used/total).coerceIn(0.0,1.0).toFloat()else 0f
-        val host=try{URI(source.url).host?:source.url}catch(_:Exception){source.url};var editing by remember(source.id){mutableStateOf(false)};var confirming by remember(source.id){mutableStateOf(false)}
-        if(confirming)AlertDialog(onDismissRequest={confirming=false},title={Text("删除订阅")},text={Text("确定从聚合中删除这个订阅来源？")},confirmButton={TextButton(onClick={confirming=false;onDelete()}){Text("删除")}},dismissButton={TextButton(onClick={confirming=false}){Text("取消")}})
-        Card(colors=CardDefaults.cardColors(containerColor=Color(0xFF172235))){Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
-            Text("${source.prefix} · $host",fontWeight=FontWeight.Bold);Text(if(source.isCf)"CF订阅 · 查询时间：${if(source.queryTime>0)java.text.SimpleDateFormat("yyyy年MM月dd日 HH:mm:ss",java.util.Locale.CHINA).format(java.util.Date(source.queryTime))else"尚未查询"}" else "快照节点：${source.nodeCount} · 上传时间：${if(source.uploadedAt>0)java.text.SimpleDateFormat("yyyy年MM月dd日 HH:mm:ss",java.util.Locale.CHINA).format(java.util.Date(source.uploadedAt))else"尚未上传"}",color=Color(0xFFB4BDCA));LinearProgressIndicator({progress},Modifier.fillMaxWidth(),color=Color(0xFF35D4C2),trackColor=Color(0xFF465267));Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Text(if(total>0)"${formatBytes(used)} / ${formatBytes(total)}"else"尚未查询流量");if(total>0)Text("${(progress*100).toInt()}%",color=Color(0xFFF2A9D1),fontWeight=FontWeight.Bold)};if(total>0)Text("剩余：${formatBytes(total-used)}",color=Color(0xFFB4BDCA))
-            Button(onClick={onUpload(uaList.lines().firstOrNull{it.isNotBlank()}?:"mihomo")},Modifier.fillMaxWidth()){Icon(if(source.isCf)Icons.Outlined.Refresh else Icons.Outlined.CloudUpload,null);Text(if(source.isCf)" 刷新CF流量"else" 拉取并上传")};OutlinedButton(onClick={editing=!editing},Modifier.fillMaxWidth()){Text("修改地址 / 前缀")};if(editing){var u by remember(source.url){mutableStateOf(source.url)};var p by remember(source.prefix){mutableStateOf(source.prefix)};OutlinedTextField(u,{u=it},Modifier.fillMaxWidth(),label={Text("订阅地址")},singleLine=true);OutlinedTextField(p,{p=it},Modifier.fillMaxWidth(),label={Text("前缀")},singleLine=true);Button(onClick={onEdit(u,p);editing=false},Modifier.fillMaxWidth()){Text("保存订阅")}};Button(onClick={confirming=true},Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Color(0xFF7A304B))){Text("删除")}
-        }}
+    private fun SourceCard(
+        source: Source,
+        uaList: String,
+        onUpload: (String) -> Unit,
+        onEdit: (String, String) -> Unit,
+        onDelete: () -> Unit
+    ) {
+        val total = source.traffic?.optDouble("total", 0.0) ?: 0.0
+        val used = source.traffic?.optDouble("used", 0.0) ?: 0.0
+        val hasTraffic = total.isFinite() && used.isFinite() && total > 0 && used >= 0
+        val progress = if (hasTraffic) (used / total).coerceIn(0.0, 1.0).toFloat() else 0f
+        val host = try { URI(source.url).host ?: "独立节点" } catch (_: Exception) { "独立节点" }
+        var editing by remember(source.id) { mutableStateOf(false) }
+        var confirming by remember(source.id) { mutableStateOf(false) }
+        val refresh = { onUpload(uaList.lines().firstOrNull { it.isNotBlank() }?.trim() ?: "mihomo") }
+        if (confirming) {
+            AlertDialog(
+                onDismissRequest = { confirming = false },
+                title = { Text("删除订阅") },
+                text = { Text("从聚合移除此来源？") },
+                confirmButton = { TextButton(onClick = { confirming = false; onDelete() }) { Text("删除") } },
+                dismissButton = { TextButton(onClick = { confirming = false }) { Text("取消") } }
+            )
+        }
+        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(listOf(source.prefix, host).filter { it.isNotBlank() }.joinToString(" · "), fontWeight = FontWeight.Bold)
+                Text(
+                    if (source.isCf) "查询时间：${chineseTime(source.queryTime)}"
+                    else "快照节点：${source.nodeCount} · 上传时间：${if (source.uploadedAt > 0) chineseTime(source.uploadedAt) else "尚未上传"}",
+                    color = Color(0xFFB4BDCA), style = MaterialTheme.typography.bodySmall
+                )
+                Column(
+                    modifier = Modifier.fillMaxWidth().clickable(enabled = source.isCf, onClick = refresh),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LinearProgressIndicator(
+                        progress = { progress }, modifier = Modifier.fillMaxWidth(),
+                        color = Color(0xFF35D4C2), trackColor = Color(0xFF465267)
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(if (hasTraffic) "${formatBytes(used)} / ${formatBytes(total)}" else "尚无完整流量信息")
+                        if (hasTraffic) Text(String.format(java.util.Locale.CHINA, "%.1f%%", progress * 100), color = Color(0xFFF2A9D1), fontWeight = FontWeight.Bold)
+                    }
+                    if (hasTraffic) Text("剩余：${formatBytes((total - used).coerceAtLeast(0.0))}", color = Color(0xFFB4BDCA))
+                    val expiry = source.traffic?.optLong("expire", 0L) ?: 0L
+                    Text("到期时间：${if (expiry > 0 && expiry <= Long.MAX_VALUE / 1000) chineseTime(expiry * 1000) else "上游未提供明确时间"}", style = MaterialTheme.typography.bodySmall)
+                    if (source.isCf) Text("点击流量区域更新；切换列表仅显示缓存", style = MaterialTheme.typography.bodySmall, color = Color(0xFFB4BDCA))
+                }
+                Button(onClick = refresh, modifier = Modifier.fillMaxWidth()) {
+                    Icon(if (source.isCf) Icons.Outlined.Refresh else Icons.Outlined.CloudUpload, null)
+                    Text(if (source.isCf) " 刷新CF流量" else " 拉取并上传")
+                }
+                OutlinedButton(onClick = { editing = !editing }, modifier = Modifier.fillMaxWidth()) { Text("修改地址 / 前缀") }
+                if (editing) {
+                    var url by remember(source.url) { mutableStateOf(source.url) }
+                    var prefix by remember(source.prefix) { mutableStateOf(source.prefix) }
+                    OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(), label = { Text("订阅地址") }, singleLine = true)
+                    OutlinedTextField(prefix, { prefix = it }, Modifier.fillMaxWidth(), label = { Text("前缀") }, singleLine = true)
+                    Button(onClick = { onEdit(url.trim(), prefix.trim()); editing = false }, modifier = Modifier.fillMaxWidth()) { Text("保存订阅") }
+                }
+                Button(onClick = { confirming = true }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7A304B))) { Text("删除") }
+            }
+        }
     }
 
     private fun formatBytes(bytes:Double):String=if(bytes<1099511627776.0)"%.2f GB".format(bytes/1073741824.0)else"%.2f TB".format(bytes/1099511627776.0)
