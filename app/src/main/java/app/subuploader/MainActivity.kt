@@ -299,7 +299,6 @@ class MainActivity : ComponentActivity() {
     private fun currentCfIndex(source: Source): Int { val array=JSONArray(request(activeBase,"/api/list","GET",token=activeToken)); for(i in 0 until array.length()) if(array.optString(i)==source.stored)return i; throw Exception("CF订阅列表已变化，请先刷新") }
     private fun updateCf(source: Source, url: String, prefix: String) { val index=currentCfIndex(source); api("/api/delete",JSONObject().put("index",index).put("value",source.stored)); api("/api/add",JSONObject().put("link",url).put("prefix",prefix)) }
     private fun deleteCf(source: Source) { val index=currentCfIndex(source); api("/api/delete",JSONObject().put("index",index).put("value",source.stored)) }
-    private fun queryCfNodeCount(source: Source): Int { return try { api("/api/source-log", JSONObject().put("index", currentCfIndex(source)).put("value", source.stored).put("refresh", false)).optJSONObject("log")?.optInt("converted", source.nodeCount) ?: source.nodeCount } catch (_: Exception) { source.nodeCount } }
     private fun queryCfTraffic(source: Source): JSONObject {
         val result = api("/api/traffic", JSONObject().put("index", currentCfIndex(source)).put("value", source.stored))
         check(completeFlow(result)) { "上游未提供完整流量，已保留上次缓存" }
@@ -434,6 +433,10 @@ class MainActivity : ComponentActivity() {
                 try {
                     if (requestedMode == "手机订阅") {
                         val current = readMobileSources()
+                        if (!refreshTraffic) {
+                            runOnUiThread { mobileCache = current; sources = current; loading = false; message = "手机列表已更新" }
+                            return@execute
+                        }
                         var ok = 0
                         var failed = 0
                         for (source in current) {
@@ -462,6 +465,7 @@ class MainActivity : ComponentActivity() {
                     } else data
                     runOnUiThread {
                         if (mode == requestedMode) {
+                            cfCache = results
                             sources = results
                             message = if (refreshTraffic && requestedMode == "CF订阅") "CF流量更新：成功 $successes，失败 $failures；失败保留原缓存" else "已切换到$requestedMode"
                         }
@@ -533,7 +537,10 @@ class MainActivity : ComponentActivity() {
                                         val resultList = refreshed
                                         runOnUiThread {
                                             mode = targetType
-                                            sources = resultList ?: emptyList()
+                                            if (resultList != null) {
+                                                if (targetType == "CF订阅") cfCache = resultList else mobileCache = resultList
+                                            }
+                                            sources = if (targetType == "CF订阅") cfCache else mobileCache
                                             addOpen = false
                                             addSaving = false
                                             loading = false
@@ -623,14 +630,14 @@ class MainActivity : ComponentActivity() {
                                         if (source.isCf) {
                                             val flow = queryCfTraffic(source)
                                             runOnUiThread {
-                                                val count = queryCfNodeCount(source)
-                                                if (mode == requestedMode) sources = sources.map { if (it.stored == source.stored) it.copy(traffic = flow, queryTime = flowTime(flow), nodeCount = count) else it }
-                                                message = "CF流量和节点数已更新并保存缓存"
+                                                cfCache = cfCache.map { if (it.url == source.url) it.copy(traffic = flow, queryTime = flowTime(flow)) else it }
+                                                if (mode == requestedMode) sources = cfCache
+                                                message = "CF流量已更新并保存缓存"
                                             }
                                         } else {
                                             val result = uploadMobileBest(source, candidates)
                                             val data = readMobileSources()
-                                            runOnUiThread { if (mode == requestedMode) sources = data; message = result }
+                                            runOnUiThread { mobileCache = data; if (mode == requestedMode) sources = data; message = result }
                                         }
                                     } catch (_: Exception) {
                                         runOnUiThread { message = "更新失败，已保留上次数据；请检查网络及上游流量信息" }
@@ -691,21 +698,20 @@ class MainActivity : ComponentActivity() {
         }
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(if (source.isCf) if (source.prefix.isBlank()) host else source.prefix else if (source.prefix.isBlank()) host else source.prefix, fontWeight = FontWeight.Bold)
+                Text(source.prefix.ifBlank { host }, fontWeight = FontWeight.Bold)
                 Text(
-                    if (source.isCf) "查询时间：${if (source.queryTime > 0) chineseTime(source.queryTime) else "尚未查询（点击卡片更新）"}"
-                    else "上传时间：${if (source.uploadedAt > 0) chineseTime(source.uploadedAt) else "尚未上传"}",
+                    if (source.isCf) "查询时间：${if (source.queryTime > 0) chineseTime(source.queryTime) else "尚未查询"}"
+                    else "快照节点：${source.nodeCount} · 上传时间：${if (source.uploadedAt > 0) chineseTime(source.uploadedAt) else "尚未上传"}",
                     color = Color(0xFFB4BDCA), style = MaterialTheme.typography.bodySmall
                 )
                 Column(
-                    modifier = Modifier.fillMaxWidth().clickable(enabled = source.isCf, onClick = refresh),
+                    modifier = Modifier.fillMaxWidth().clickable(onClick = refresh),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Column(Modifier.fillMaxWidth().clickable(onClick = refresh), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        LinearProgressIndicator(
-                            progress = { progress }, modifier = Modifier.fillMaxWidth(),
-                            color = Color(0xFF35D4C2), trackColor = Color(0xFF465267)
-                        )
+                    LinearProgressIndicator(
+                        progress = { progress }, modifier = Modifier.fillMaxWidth(),
+                        color = Color(0xFF35D4C2), trackColor = Color(0xFF465267)
+                    )
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(if (hasTraffic) "${formatBytes(used)} / ${formatBytes(total)}" else "尚无完整流量信息")
                         if (hasTraffic) Text(String.format(java.util.Locale.CHINA, "%.1f%%", progress * 100), color = Color(0xFFF2A9D1), fontWeight = FontWeight.Bold)
