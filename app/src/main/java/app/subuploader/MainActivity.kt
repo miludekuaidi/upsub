@@ -415,7 +415,7 @@ class MainActivity : ComponentActivity() {
         var uaList by remember { mutableStateOf(prefs.getString("uas", "mihomo\nclash-verge/v2.3.5\nclash.meta\nclash") ?: "mihomo") }
         var message by remember { mutableStateOf("请输入 CF Worker 地址并登录") }
         var searchOpen by remember { mutableStateOf(false) }
-        var searchText by remember { mutableStateOf("")
+        var searchText by remember { mutableStateOf("") }
         var loading by remember { mutableStateOf(false) }
         var addOpen by remember { mutableStateOf(false) }
         var addSaving by remember { mutableStateOf(false) }
