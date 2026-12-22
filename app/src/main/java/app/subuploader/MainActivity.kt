@@ -395,6 +395,8 @@ class MainActivity : ComponentActivity() {
         var token by remember { mutableStateOf(savedCredentials?.optString("token", "") ?: prefs.getString("token", "") ?: "") }
         var mode by remember { mutableStateOf("手机订阅") }
         var sources by remember { mutableStateOf(emptyList<Source>()) }
+        var mobileCache by remember { mutableStateOf(emptyList<Source>()) }
+        var cfCache by remember { mutableStateOf(emptyList<Source>()) }
         var uaList by remember { mutableStateOf(prefs.getString("uas", "mihomo\nclash-verge/v2.3.5\nclash.meta\nclash") ?: "mihomo") }
         var message by remember { mutableStateOf("请输入 CF Worker 地址并登录") }
         var loading by remember { mutableStateOf(false) }
@@ -421,11 +423,11 @@ class MainActivity : ComponentActivity() {
                             try { uploadMobileBest(source, uaList.lines()); ok++ } catch (_: Exception) { failed++ }
                         }
                         val latest = readMobileSources()
-                        runOnUiThread { sources = latest; message = "手机订阅刷新完成：成功 $ok，失败 $failed"; loading = false }
+                        runOnUiThread { sources = latest; mobileCache = latest; message = "手机订阅刷新完成：成功 $ok，失败 $failed"; loading = false }
                         return@execute
                     }
                     val data = readCfSources()
-                    runOnUiThread { if (mode == requestedMode) sources = data }
+                    runOnUiThread { if (mode == requestedMode) { sources = data; cfCache = data } }
                     var successes = 0
                     var failures = 0
                     val results = if (refreshTraffic && requestedMode == "CF订阅") {
@@ -470,7 +472,7 @@ class MainActivity : ComponentActivity() {
                                 writeCredentials(server, username, password, cookie)
                                 activeBase = server; activeToken = cookie
                                 val data = readMobileSources()
-                                runOnUiThread { base = server; token = cookie; sources = data; configVisible = false; message = "已自动续期登录"; loading = false }
+                                runOnUiThread { base = server; token = cookie; sources = data; mobileCache = data; configVisible = false; message = "已自动续期登录"; loading = false }
                             } catch (_: Exception) {
                                 runOnUiThread { configVisible = true; message = "自动续期失败，请检查登录信息"; loading = false }
                             }
@@ -573,7 +575,7 @@ class MainActivity : ComponentActivity() {
                                             activeToken = cookie
                                             runOnUiThread { base = server; token = cookie }
                                             val data = readMobileSources()
-                                            runOnUiThread { sources = data; mode = "手机订阅"; configVisible = false; message = "登录成功，已读取 ${data.size} 个手机来源"; loading = false }
+                                            runOnUiThread { sources = data; mobileCache = data; mode = "手机订阅"; configVisible = false; message = "登录成功，已读取 ${data.size} 个手机来源"; loading = false }
                                         } catch (e: Exception) { runOnUiThread { message = "登录失败：${e.message}"; loading = false } }
                                     }
                                 }, Modifier.fillMaxWidth()) { Text(if (loading) "处理中…" else "登录") }
@@ -582,7 +584,7 @@ class MainActivity : ComponentActivity() {
                     }
                     item {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(enabled = !loading && !addSaving, onClick = { mode = if (mode == "手机订阅") "CF订阅" else "手机订阅"; reload() }, modifier = Modifier.weight(1f)) { Text("管理${if (mode == "手机订阅") "CF订阅" else "手机订阅"}") }
+                            OutlinedButton(enabled = !loading && !addSaving, onClick = { if(mode=="手机订阅"){mode="CF订阅";sources=cfCache;message=if(cfCache.isEmpty())"CF列表尚未读取，请点击刷新" else "已切换到CF订阅（未刷新）"}else{mode="手机订阅";sources=mobileCache;message=if(mobileCache.isEmpty())"手机列表尚未读取，请点击刷新" else "已切换到手机订阅（未刷新）"} }, modifier = Modifier.weight(1f)) { Text("管理${if (mode == "手机订阅") "CF订阅" else "手机订阅"}") }
                             OutlinedButton(enabled = !loading && !addSaving, onClick = { reload(refreshTraffic = true) }, modifier = Modifier.weight(1f)) { Icon(Icons.Outlined.Refresh, null); Text(" 刷新") }
                         }
                     }
