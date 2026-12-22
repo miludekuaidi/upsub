@@ -684,7 +684,7 @@ class MainActivity : ComponentActivity() {
         val hasTraffic = total.isFinite() && used.isFinite() && total > 0 && used >= 0
         val progress = if (hasTraffic) (used / total).coerceIn(0.0, 1.0).toFloat() else 0f
         val host = try { URI(source.url).host ?: "独立节点" } catch (_: Exception) { "独立节点" }
-        var editing by remember(source.id) { mutableStateOf(false) }
+        var editing by remember(source.id, source.url, source.prefix) { mutableStateOf(false) }
         var confirming by remember(source.id) { mutableStateOf(false) }
         val refresh = { onUpload(uaList.lines().firstOrNull { it.isNotBlank() }?.trim() ?: "mihomo") }
         if (confirming) {
@@ -698,7 +698,22 @@ class MainActivity : ComponentActivity() {
         }
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(source.prefix.ifBlank { host }, fontWeight = FontWeight.Bold)
+                Text(
+                    text = source.prefix.ifBlank { host },
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable(onClickLabel = if (editing) "收起编辑" else "编辑地址和前缀") {
+                            editing = !editing
+                        }
+                        .padding(vertical = 8.dp),
+                    fontWeight = FontWeight.Bold
+                )
+                if (editing) {
+                    var url by remember(source.url) { mutableStateOf(source.url) }
+                    var prefix by remember(source.prefix) { mutableStateOf(source.prefix) }
+                    OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(), label = { Text("订阅地址") }, singleLine = true)
+                    OutlinedTextField(prefix, { prefix = it }, Modifier.fillMaxWidth(), label = { Text("前缀") }, singleLine = true)
+                    Button(onClick = { onEdit(url.trim(), prefix.trim()); editing = false }, modifier = Modifier.fillMaxWidth()) { Text("保存订阅") }
+                }
                 Text(
                     if (source.isCf) "查询时间：${if (source.queryTime > 0) chineseTime(source.queryTime) else "尚未查询"}"
                     else "快照节点：${source.nodeCount} · 上传时间：${if (source.uploadedAt > 0) chineseTime(source.uploadedAt) else "尚未上传"}",
@@ -720,14 +735,6 @@ class MainActivity : ComponentActivity() {
                     val expiry = source.traffic?.optLong("expire", 0L) ?: 0L
                     Text("到期时间：${if (expiry > 0 && expiry <= Long.MAX_VALUE / 1000) chineseTime(expiry * 1000) else "上游未提供明确时间"}", style = MaterialTheme.typography.bodySmall)
 
-                }
-                OutlinedButton(onClick = { editing = !editing }, modifier = Modifier.fillMaxWidth()) { Text("修改地址 / 前缀") }
-                if (editing) {
-                    var url by remember(source.url) { mutableStateOf(source.url) }
-                    var prefix by remember(source.prefix) { mutableStateOf(source.prefix) }
-                    OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(), label = { Text("订阅地址") }, singleLine = true)
-                    OutlinedTextField(prefix, { prefix = it }, Modifier.fillMaxWidth(), label = { Text("前缀") }, singleLine = true)
-                    Button(onClick = { onEdit(url.trim(), prefix.trim()); editing = false }, modifier = Modifier.fillMaxWidth()) { Text("保存订阅") }
                 }
                 Button(onClick = { confirming = true }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7A304B))) { Text("删除") }
             }
