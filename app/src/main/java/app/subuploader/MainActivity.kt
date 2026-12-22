@@ -15,6 +15,7 @@ import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Logout
 import androidx.compose.material3.*
@@ -413,6 +414,8 @@ class MainActivity : ComponentActivity() {
         var cfCache by remember { mutableStateOf(emptyList<Source>()) }
         var uaList by remember { mutableStateOf(prefs.getString("uas", "mihomo\nclash-verge/v2.3.5\nclash.meta\nclash") ?: "mihomo") }
         var message by remember { mutableStateOf("请输入 CF Worker 地址并登录") }
+        var searchOpen by remember { mutableStateOf(false) }
+        var searchText by remember { mutableStateOf("")
         var loading by remember { mutableStateOf(false) }
         var addOpen by remember { mutableStateOf(false) }
         var addSaving by remember { mutableStateOf(false) }
@@ -551,7 +554,7 @@ class MainActivity : ComponentActivity() {
             }
             Scaffold(
                 contentWindowInsets = WindowInsets.safeDrawing,
-                topBar = { TopAppBar(title = { Row(verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Outlined.CloudUpload, null); Text(" 订阅上传助手", fontWeight = FontWeight.Bold) } }) }
+                topBar = { TopAppBar(title = { Row(verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Outlined.CloudUpload, null); Text(" 订阅上传助手", fontWeight = FontWeight.Bold) } }, actions = { IconButton(onClick={searchOpen=!searchOpen}){Icon(Icons.Outlined.Search,"搜索前缀")} }) }
             ) { padding ->
                 LazyColumn(Modifier.fillMaxSize().background(Color(0xFF0B1220)).padding(padding), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     item {
@@ -608,8 +611,9 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     item { Text(message, color = Color(0xFF9BE7B3)) }
+                    if(searchOpen) item { OutlinedTextField(searchText,{searchText=it},Modifier.fillMaxWidth(),label={Text("按前缀筛选")},singleLine=true) }
                     item { Button(enabled = !loading && !addSaving, onClick={addError=null;addOpen=true},modifier=Modifier.fillMaxWidth()){Text("添加订阅")} }
-                    items(sources, key = { it.id }) { source ->
+                    items(sources.filter { searchText.isBlank() || it.prefix.contains(searchText, true) }, key = { it.id }) { source ->
                         SourceCard(source, uaList, onUpload = {
                             if (!loading && !addSaving) {
                                 activeBase = base; activeToken = token
@@ -688,7 +692,7 @@ class MainActivity : ComponentActivity() {
         }
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(listOf(source.prefix, host).filter { it.isNotBlank() }.joinToString(" · "), fontWeight = FontWeight.Bold)
+                Text(if (source.isCf) "${source.prefix} · ${source.nodeCount} 个节点" else listOf(source.prefix, host).filter { it.isNotBlank() }.joinToString(" · "), fontWeight = FontWeight.Bold)
                 Text(
                     if (source.isCf) "查询时间：${if (source.queryTime > 0) chineseTime(source.queryTime) else "尚未查询（点击卡片更新）"}"
                     else "快照节点：${source.nodeCount} · 上传时间：${if (source.uploadedAt > 0) chineseTime(source.uploadedAt) else "尚未上传"}",
