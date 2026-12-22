@@ -15,6 +15,8 @@ import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.Logout
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -130,9 +132,19 @@ class MainActivity : ComponentActivity() {
         return total.isFinite() && total > 0 && used.isFinite() && used >= 0
     }
 
+    private val cfCacheMaxAge = 15 * 60 * 1000L
     private fun readCfCache(value: String): JSONObject? = try {
-        prefs.getString(cfCacheKey(value), null)?.let { JSONObject(it) }
+        val cache = prefs.getString(cfCacheKey(value), null)?.let { JSONObject(it) } ?: return null
+        if (System.currentTimeMillis() - cache.optLong("time", 0L) > cfCacheMaxAge) return null
+        cache
     } catch (_: Exception) { null }
+    private fun clearCfCache() {
+        prefs.all.keys.filter { it.startsWith("cf-traffic-v2:") }.forEach { prefs.edit().remove(it).apply() }
+    }
+    private fun clearLogin() {
+        prefs.edit().clear().apply()
+        activeBase = ""; activeToken = ""
+    }
 
     private fun flowTime(data: JSONObject): Long = data.optLong("checkedAt", 0L).takeIf { it > 0 } ?: System.currentTimeMillis()
     private fun chineseTime(time: Long): String = if (time > 0) java.text.SimpleDateFormat("yyyy年MM月dd日 ahh:mm:ss", java.util.Locale.CHINA).format(java.util.Date(time)) else "尚未查询"
@@ -541,8 +553,10 @@ class MainActivity : ComponentActivity() {
             ) { padding ->
                 LazyColumn(Modifier.fillMaxSize().background(Color(0xFF0B1220)).padding(padding), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     item {
-                        OutlinedButton(onClick = { configVisible = !configVisible }, Modifier.fillMaxWidth()) {
-                            Text(if (configVisible) "隐藏登录配置" else "显示登录配置")
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { configVisible = !configVisible }, modifier = Modifier.weight(1f)) { Text(if (configVisible) "隐藏登录配置" else "显示登录配置") }
+                            OutlinedButton(onClick = { clearCfCache(); sources = sources.map { if (it.isCf) it.copy(traffic = null, queryTime = 0L) else it }; message = "CF流量缓存已清除" }, modifier = Modifier.weight(1f)) { Icon(Icons.Outlined.DeleteSweep, null); Text("清除缓存") }
+                            OutlinedButton(onClick = { clearLogin(); token = ""; password = ""; sources = emptyList(); configVisible = true; message = "已退出登录" }, modifier = Modifier.weight(1f)) { Icon(Icons.Outlined.Logout, null); Text("退出") }
                         }
                     }
                     if (configVisible) item {
@@ -674,7 +688,7 @@ class MainActivity : ComponentActivity() {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(listOf(source.prefix, host).filter { it.isNotBlank() }.joinToString(" · "), fontWeight = FontWeight.Bold)
                 Text(
-                    if (source.isCf) "查询时间：${chineseTime(source.queryTime)}"
+                    if (source.isCf) "查询时间：${if (source.queryTime > 0) chineseTime(source.queryTime) else "尚未查询（点击卡片更新）"}"
                     else "快照节点：${source.nodeCount} · 上传时间：${if (source.uploadedAt > 0) chineseTime(source.uploadedAt) else "尚未上传"}",
                     color = Color(0xFFB4BDCA), style = MaterialTheme.typography.bodySmall
                 )
