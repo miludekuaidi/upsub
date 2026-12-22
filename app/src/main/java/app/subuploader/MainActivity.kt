@@ -133,11 +133,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private val cfCacheMaxAge = 15 * 60 * 1000L
-    private fun readCfCache(value: String): JSONObject? = try {
-        val cache = prefs.getString(cfCacheKey(value), null)?.let { JSONObject(it) } ?: return null
-        if (System.currentTimeMillis() - cache.optLong("time", 0L) > cfCacheMaxAge) return null
-        cache
-    } catch (_: Exception) { null }
+    private fun readCfCache(value: String): JSONObject? {
+        return try {
+            val raw = prefs.getString(cfCacheKey(value), null) ?: return null
+            val cache = JSONObject(raw)
+            if (System.currentTimeMillis() - cache.optLong("time", 0L) > cfCacheMaxAge) null else cache
+        } catch (_: Exception) { null }
+    }
     private fun clearCfCache() {
         prefs.all.keys.filter { it.startsWith("cf-traffic-v2:") }.forEach { prefs.edit().remove(it).apply() }
     }
