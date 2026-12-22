@@ -462,8 +462,9 @@ class MainActivity : ComponentActivity() {
                 loading = true
                 executor.execute {
                     try {
-                        val data = readMobileSources()
-                        runOnUiThread { sources = data; message = "已自动恢复登录，读取 ${data.size} 个手机来源"; loading = false }
+                        val mobileData = readMobileSources()
+                        val cfData = readCfSources()
+                        runOnUiThread { mobileCache = mobileData; cfCache = cfData; sources = mobileData; message = "已自动恢复登录，已缓存手机和CF列表"; loading = false }
                     } catch (e: Exception) {
                         if (e.message?.contains("HTTP 401") == true && password.isNotBlank()) {
                             try {
@@ -471,8 +472,9 @@ class MainActivity : ComponentActivity() {
                                 val cookie = openSession(server, username, password)
                                 writeCredentials(server, username, password, cookie)
                                 activeBase = server; activeToken = cookie
-                                val data = readMobileSources()
-                                runOnUiThread { base = server; token = cookie; sources = data; mobileCache = data; configVisible = false; message = "已自动续期登录"; loading = false }
+                                val mobileData = readMobileSources()
+                                val cfData = readCfSources()
+                                runOnUiThread { base = server; token = cookie; mobileCache = mobileData; cfCache = cfData; sources = mobileData; message = "已自动续期登录，已缓存手机和CF列表"; loading = false }
                             } catch (_: Exception) {
                                 runOnUiThread { configVisible = true; message = "自动续期失败，请检查登录信息"; loading = false }
                             }
@@ -575,7 +577,8 @@ class MainActivity : ComponentActivity() {
                                             activeToken = cookie
                                             runOnUiThread { base = server; token = cookie }
                                             val data = readMobileSources()
-                                            runOnUiThread { sources = data; mobileCache = data; mode = "手机订阅"; configVisible = false; message = "登录成功，已读取 ${data.size} 个手机来源"; loading = false }
+                                            val cfData = readCfSources()
+                                            runOnUiThread { sources = data; mobileCache = data; cfCache = cfData; mode = "手机订阅"; configVisible = false; message = "登录成功，已缓存手机 ${data.size} 个、CF ${cfData.size} 个订阅"; loading = false }
                                         } catch (e: Exception) { runOnUiThread { message = "登录失败：${e.message}"; loading = false } }
                                     }
                                 }, Modifier.fillMaxWidth()) { Text(if (loading) "处理中…" else "登录") }
