@@ -559,9 +559,7 @@ class MainActivity : ComponentActivity() {
                 LazyColumn(Modifier.fillMaxSize().background(Color(0xFF0B1220)).padding(padding), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     item {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { configVisible = !configVisible }, modifier = Modifier.weight(1f)) { Text(if (configVisible) "隐藏登录配置" else "显示登录配置") }
-                            OutlinedButton(onClick = { clearCfCache(); sources = sources.map { if (it.isCf) it.copy(traffic = null, queryTime = 0L) else it }; message = "CF流量缓存已清除" }, modifier = Modifier.weight(1f)) { Icon(Icons.Outlined.DeleteSweep, null); Text("清除缓存") }
-                            OutlinedButton(onClick = { clearLogin(); token = ""; password = ""; sources = emptyList(); configVisible = true; message = "已退出登录" }, modifier = Modifier.weight(1f)) { Icon(Icons.Outlined.Logout, null); Text("退出") }
+                            OutlinedButton(onClick = { configVisible = !configVisible }, modifier = Modifier.fillMaxWidth()) { Text(if (configVisible) "隐藏登录配置" else "显示登录配置") }
                         }
                     }
                     if (configVisible) item {
@@ -692,21 +690,22 @@ class MainActivity : ComponentActivity() {
             )
         }
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
-            Column(Modifier.padding(14.dp).clickable(onClick = refresh), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(if (source.isCf) if (source.prefix.isBlank()) "${source.nodeCount} 个节点" else source.prefix else if (source.prefix.isBlank()) host else source.prefix, fontWeight = FontWeight.Bold)
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(if (source.isCf) if (source.prefix.isBlank()) host else source.prefix else if (source.prefix.isBlank()) host else source.prefix, fontWeight = FontWeight.Bold)
                 Text(
-                    if (source.isCf) "节点：${source.nodeCount} · 查询时间：${if (source.queryTime > 0) chineseTime(source.queryTime) else "尚未查询（点击卡片更新）"}"
-                    else "快照节点：${source.nodeCount} · 上传时间：${if (source.uploadedAt > 0) chineseTime(source.uploadedAt) else "尚未上传"}",
+                    if (source.isCf) "查询时间：${if (source.queryTime > 0) chineseTime(source.queryTime) else "尚未查询（点击卡片更新）"}"
+                    else "上传时间：${if (source.uploadedAt > 0) chineseTime(source.uploadedAt) else "尚未上传"}",
                     color = Color(0xFFB4BDCA), style = MaterialTheme.typography.bodySmall
                 )
                 Column(
                     modifier = Modifier.fillMaxWidth().clickable(enabled = source.isCf, onClick = refresh),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    LinearProgressIndicator(
-                        progress = { progress }, modifier = Modifier.fillMaxWidth(),
-                        color = Color(0xFF35D4C2), trackColor = Color(0xFF465267)
-                    )
+                    Column(Modifier.fillMaxWidth().clickable(onClick = refresh), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LinearProgressIndicator(
+                            progress = { progress }, modifier = Modifier.fillMaxWidth(),
+                            color = Color(0xFF35D4C2), trackColor = Color(0xFF465267)
+                        )
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(if (hasTraffic) "${formatBytes(used)} / ${formatBytes(total)}" else "尚无完整流量信息")
                         if (hasTraffic) Text(String.format(java.util.Locale.CHINA, "%.1f%%", progress * 100), color = Color(0xFFF2A9D1), fontWeight = FontWeight.Bold)
@@ -714,7 +713,7 @@ class MainActivity : ComponentActivity() {
                     if (hasTraffic) Text("剩余：${formatBytes((total - used).coerceAtLeast(0.0))}", color = Color(0xFFB4BDCA))
                     val expiry = source.traffic?.optLong("expire", 0L) ?: 0L
                     Text("到期时间：${if (expiry > 0 && expiry <= Long.MAX_VALUE / 1000) chineseTime(expiry * 1000) else "上游未提供明确时间"}", style = MaterialTheme.typography.bodySmall)
-                    if (source.isCf) Text("点击流量区域更新；切换列表仅显示缓存", style = MaterialTheme.typography.bodySmall, color = Color(0xFFB4BDCA))
+
                 }
                 OutlinedButton(onClick = { editing = !editing }, modifier = Modifier.fillMaxWidth()) { Text("修改地址 / 前缀") }
                 if (editing) {
