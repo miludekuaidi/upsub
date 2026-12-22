@@ -571,8 +571,8 @@ class MainActivity : ComponentActivity() {
                     }
                     item {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(enabled = !loading && !addSaving, onClick = { mode = if (mode == "手机订阅") "CF订阅" else "手机订阅"; reload() }, Modifier.weight(1f)) { Text("管理${if (mode == "手机订阅") "CF订阅" else "手机订阅"}") }
-                            OutlinedButton(enabled = !loading && !addSaving, onClick = { reload(refreshTraffic = true) }, Modifier.weight(1f)) { Icon(Icons.Outlined.Refresh, null); Text(" 刷新") }
+                            OutlinedButton(enabled = !loading && !addSaving, onClick = { mode = if (mode == "手机订阅") "CF订阅" else "手机订阅"; reload() }, modifier = Modifier.weight(1f)) { Text("管理${if (mode == "手机订阅") "CF订阅" else "手机订阅"}") }
+                            OutlinedButton(enabled = !loading && !addSaving, onClick = { reload(refreshTraffic = true) }, modifier = Modifier.weight(1f)) { Icon(Icons.Outlined.Refresh, null); Text(" 刷新") }
                         }
                     }
                     item { Text(message, color = Color(0xFF9BE7B3)) }
