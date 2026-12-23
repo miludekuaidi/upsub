@@ -316,7 +316,26 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun currentCfIndex(source: Source): Int { val array=JSONArray(request(activeBase,"/api/list","GET",token=activeToken)); for(i in 0 until array.length()) if(array.optString(i)==source.stored)return i; throw Exception("CF订阅列表已变化，请先刷新") }
-    private fun updateCf(source: Source, url: String, prefix: String) { val index=currentCfIndex(source); api("/api/delete",JSONObject().put("index",index).put("value",source.stored)); api("/api/add",JSONObject().put("link",url).put("prefix",prefix)) }
+    private fun updateCf(source: Source, url: String, prefix: String) {
+        val next = url.trim()
+        val target = URI(next)
+        require(target.scheme?.lowercase() in listOf("http", "https") && !target.host.isNullOrBlank() && target.rawUserInfo == null) { "订阅地址无效" }
+        val requestBody = JSONObject()
+            .put("index", currentCfIndex(source))
+            .put("value", source.stored)
+            .put("url", next)
+            .put("prefix", prefix.trim())
+        // Never fall back to delete-and-add, even against an older Worker.
+        val reply = api("/api/update-source", requestBody)
+        check(reply.has("stored") && reply.has("prefix")) {
+            "Worker尚未升级完整编辑接口，请先部署新版Worker，刷新列表核对，不会删除原订阅"
+        }
+        if (next != source.url) {
+            // The new URL must not inherit previously displayed data from either address.
+            prefs.edit().remove(cfCacheKey(source.url)).remove(cfCacheKey(next)).apply()
+        }
+        recordUpdate(source, "CF订阅已原位保存，附加设置保留")
+    }
     private fun deleteCf(source: Source) { val index=currentCfIndex(source); api("/api/delete",JSONObject().put("index",index).put("value",source.stored)) }
     private fun queryCfTraffic(source: Source): JSONObject {
         val result = api("/api/traffic", JSONObject().put("index", currentCfIndex(source)).put("value", source.stored))
