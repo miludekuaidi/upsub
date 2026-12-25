@@ -782,6 +782,7 @@ class MainActivity : ComponentActivity() {
                     OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(), label = { Text("订阅地址") }, singleLine = true)
                     OutlinedTextField(prefix, { prefix = it }, Modifier.fillMaxWidth(), label = { Text("前缀") }, singleLine = true)
                     Button(onClick = { onEdit(url.trim(), prefix.trim()); editing = false }, modifier = Modifier.fillMaxWidth()) { Text("保存订阅") }
+                    Button(onClick = { confirming = true }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7A304B))) { Text("删除订阅") }
                 }
                 Text(
                     if (source.isCf) "查询时间：${if (source.queryTime > 0) chineseTime(source.queryTime) else "尚未查询"}"
@@ -805,7 +806,6 @@ class MainActivity : ComponentActivity() {
                     Text("到期时间：${if (expiry > 0 && expiry <= Long.MAX_VALUE / 1000) chineseTime(expiry * 1000) else "上游未提供明确时间"}", style = MaterialTheme.typography.bodySmall)
 
                 }
-                Button(onClick = { confirming = true }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7A304B))) { Text("删除") }
             }
         }
     }
