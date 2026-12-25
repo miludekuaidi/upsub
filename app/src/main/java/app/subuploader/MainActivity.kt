@@ -308,7 +308,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateMobile(source: Source, url: String, prefix: String) {
-        api("/api/mobile/update", JSONObject().put("id", source.id).put("url", url).put("prefix", prefix))
+        val next = url.trim()
+        val target = URI(next)
+        require(target.scheme?.lowercase() in listOf("http", "https") && !target.host.isNullOrBlank() && target.rawUserInfo == null) { "订阅地址无效" }
+        api("/api/mobile/update", JSONObject().put("id", source.id).put("url", next).put("prefix", prefix.trim()))
+        recordUpdate(source, if (next == source.url) "手机订阅前缀已保存" else "手机订阅地址已更新，旧快照已清除")
     }
 
     private fun deleteMobile(source: Source) {
