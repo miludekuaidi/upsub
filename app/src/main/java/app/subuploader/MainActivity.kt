@@ -42,7 +42,9 @@ private data class Source(
     val stored: String = "",
     val isCf: Boolean = false,
     val queryTime: Long = 0L
-)
+,
+    val filterMatch: String = "",
+    val filterExclude: String = "")
 
 @OptIn(ExperimentalMaterial3Api::class)
 class MainActivity : ComponentActivity() {
@@ -813,6 +815,10 @@ class MainActivity : ComponentActivity() {
                     OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(), label = { Text("订阅地址") }, singleLine = true)
                     OutlinedTextField(prefix, { prefix = it }, Modifier.fillMaxWidth(), label = { Text("前缀") }, singleLine = true)
                     Button(onClick = { onEdit(url.trim(), prefix.trim()); editing = false }, modifier = Modifier.fillMaxWidth()) { Text("保存订阅") }
+                    var filterMatch by remember(source.id, source.filterMatch) { mutableStateOf(source.filterMatch) }
+                    var filterExclude by remember(source.id, source.filterExclude) { mutableStateOf(source.filterExclude) }
+                    OutlinedTextField(filterMatch, { filterMatch = it }, Modifier.fillMaxWidth(), label = { Text("节点筛选 · 正则匹配") }, singleLine = true)
+                    OutlinedTextField(filterExclude, { filterExclude = it }, Modifier.fillMaxWidth(), label = { Text("节点筛选 · 正则排除") }, singleLine = true)
                     Button(onClick = { confirming = true }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7A304B))) { Text("删除订阅") }
                 }
                 Text(
