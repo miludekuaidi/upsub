@@ -7,6 +7,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -45,7 +47,8 @@ private data class Source(
     val queryTime: Long = 0L,
     val filterMatch: String = "",
     val filterExclude: String = "",
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    val inline: Boolean = false
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -206,8 +209,28 @@ class MainActivity : ComponentActivity() {
     private fun sourceArray(array: JSONArray, cf: Boolean): List<Source> = buildList {
         for (i in 0 until array.length()) {
             val item = array.getJSONObject(i)
-            add(Source(item.optString("id"), item.optString("url"), item.optString("prefix"), item.optInt("nodeCount"), item.optLong("uploadedAt"), item.optJSONObject("traffic"), if (cf) item.toString() else "", cf, 0L, item.optString("filterMatch"), item.optString("filterExclude"), item.optBoolean("enabled", true)))
+            add(Source(item.optString("id"), item.optString("url"), item.optString("prefix"), item.optInt("nodeCount"), item.optLong("uploadedAt"), item.optJSONObject("traffic"), if (cf) item.toString() else "", cf, 0L, item.optString("filterMatch"), item.optString("filterExclude"), item.optBoolean("enabled", true), item.optBoolean("inline", false)))
         }
+    }
+
+    private fun addPastedSubscription(type: String, content: String, prefix: String) {
+        require(content.length <= 2_000_000) { "粘贴内容不能超过200万字符" }
+        val parsed = try { SubscriptionReader.parse(content) } catch (_: Exception) {
+            throw IllegalArgumentException("内容解析失败，请检查 YAML、JSON、Base64 或分享链接格式")
+        }
+        require(parsed.nodes.isNotEmpty()) { "未识别到有效节点，未添加订阅" }
+        val array = JSONArray()
+        parsed.nodes.forEach { array.put(it) }
+        val normalized = JSONObject().put("proxies", array).toString()
+        require(normalized.length <= 2_000_000) { "转换后的内容超过上传限制，请分批添加" }
+        val response = if (type == "手机订阅") {
+            api("/api/mobile/import", JSONObject().put("content", normalized).put("prefix", prefix.trim()))
+        } else {
+            api("/api/add", JSONObject().put("link", normalized).put("prefix", prefix.trim()))
+        }
+        check(response.optBoolean("ok")) { "导入未确认，请刷新列表核对" }
+        recordUpdate(Source("import", "", prefix, parsed.nodes.size, 0L, null),
+            "粘贴导入：" + parsed.format + "，有效 " + parsed.nodes.size + "，跳过 " + parsed.skipped)
     }
 
     private fun addMobile(url: String, prefix: String) { api("/api/mobile/add", JSONObject().put("url", url).put("prefix", prefix)) }
@@ -230,6 +253,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun uploadMobileBest(source: Source, candidates: List<String>): String {
+        require(!source.inline) { "此来源为粘贴导入快照，无远程地址，不会发起网络拉取" }
         val uas = candidates.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(12).ifEmpty { listOf("mihomo") }
         val lines = mutableListOf<String>()
         var bestCount = 0
@@ -365,88 +389,59 @@ class MainActivity : ComponentActivity() {
         saving: Boolean,
         error: String?,
         onClose: () -> Unit,
-        onSave: (String, String, String) -> Unit
+        onSave: (String, String, String, Boolean) -> Unit
     ) {
         var type by remember { mutableStateOf(initialType) }
         var url by remember { mutableStateOf("") }
+        var pasted by remember { mutableStateOf("") }
+        var pasteMode by remember { mutableStateOf(false) }
         var prefix by remember { mutableStateOf("") }
         var inputError by remember { mutableStateOf<String?>(null) }
-
         AlertDialog(
             onDismissRequest = { if (!saving) onClose() },
             title = { Text("添加订阅") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("订阅类型")
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilterChip(
-                            selected = type == "手机订阅",
-                            onClick = { type = "手机订阅"; inputError = null },
-                            enabled = !saving,
-                            label = { Text("手机订阅") },
-                            modifier = Modifier.weight(1f)
-                        )
-                        FilterChip(
-                            selected = type == "CF订阅",
-                            onClick = { type = "CF订阅"; inputError = null },
-                            enabled = !saving,
-                            label = { Text("CF订阅") },
-                            modifier = Modifier.weight(1f)
-                        )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(selected = type == "手机订阅", onClick = { type = "手机订阅"; inputError = null }, enabled = !saving, label = { Text("手机订阅") }, modifier = Modifier.weight(1f))
+                        FilterChip(selected = type == "CF订阅", onClick = { type = "CF订阅"; inputError = null }, enabled = !saving, label = { Text("CF订阅") }, modifier = Modifier.weight(1f))
                     }
-                    OutlinedTextField(
-                        value = url,
-                        onValueChange = { url = it; inputError = null },
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = !saving,
-                        label = { Text("订阅地址") },
-                        singleLine = true
-                    )
-                    OutlinedTextField(
-                        value = prefix,
-                        onValueChange = { prefix = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = !saving,
-                        label = { Text("前缀（可选）") },
-                        singleLine = true
-                    )
-                    Text(
-                        text = if (type == "手机订阅") "由手机拉取，上传到CF保存快照" else "由CF直接请求上游订阅",
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(selected = !pasteMode, onClick = { pasteMode = false; inputError = null }, enabled = !saving, label = { Text("订阅地址") }, modifier = Modifier.weight(1f))
+                        FilterChip(selected = pasteMode, onClick = { pasteMode = true; inputError = null }, enabled = !saving, label = { Text("粘贴内容") }, modifier = Modifier.weight(1f))
+                    }
+                    if (pasteMode) {
+                        OutlinedTextField(value = pasted, onValueChange = { pasted = it; inputError = null }, modifier = Modifier.fillMaxWidth(), enabled = !saving,
+                            label = { Text("订阅内容") }, placeholder = { Text("YAML / JSON / Base64 / vless:// 等分享链接，可多行粘贴") }, minLines = 5, maxLines = 10)
+                        Text(if (type == "手机订阅") "在手机本地解析后上传静态节点快照；没有远程地址，不自动拉取更新。" else "解析后作为 CF 节点条目保存；不是远程订阅，不自动更新。", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        OutlinedTextField(value = url, onValueChange = { url = it; inputError = null }, modifier = Modifier.fillMaxWidth(), enabled = !saving, label = { Text("订阅地址") }, singleLine = true)
+                        Text(if (type == "手机订阅") "由手机拉取，上传到CF保存快照" else "由CF直接请求上游订阅", style = MaterialTheme.typography.bodySmall)
+                    }
+                    OutlinedTextField(value = prefix, onValueChange = { prefix = it }, modifier = Modifier.fillMaxWidth(), enabled = !saving, label = { Text("前缀（可选）") }, singleLine = true)
                     val displayedError = inputError ?: error
-                    if (!displayedError.isNullOrBlank()) {
-                        Text(displayedError, color = MaterialTheme.colorScheme.error)
-                    }
+                    if (!displayedError.isNullOrBlank()) Text(displayedError, color = MaterialTheme.colorScheme.error)
                 }
             },
             confirmButton = {
-                Button(
-                    enabled = !saving,
-                    onClick = {
+                Button(enabled = !saving, onClick = {
+                    if (pasteMode) {
+                        if (pasted.isBlank()) inputError = "请粘贴订阅内容"
+                        else if (pasted.length > 2_000_000) inputError = "粘贴内容不能超过200万字符"
+                        else onSave(type, pasted.trim(), prefix.trim(), true)
+                    } else {
                         val cleanUrl = url.trim()
-                        if (cleanUrl.isEmpty()) {
-                            inputError = "请填写订阅地址"
-                        } else {
-                            try {
-                                val parsed = URI(cleanUrl)
-                                require(parsed.scheme?.lowercase() in listOf("http", "https"))
-                                require(!parsed.host.isNullOrBlank())
-                                require(parsed.rawUserInfo == null)
-                                onSave(type, cleanUrl, prefix.trim())
-                            } catch (_: Exception) {
-                                inputError = "请输入有效的HTTP或HTTPS订阅链接"
-                            }
-                        }
+                        val valid = runCatching {
+                            val parsed = URI(cleanUrl)
+                            require(parsed.scheme?.lowercase() in listOf("http", "https") && !parsed.host.isNullOrBlank() && parsed.rawUserInfo == null)
+                        }.isSuccess
+                        if (!valid) inputError = "请输入有效的HTTP或HTTPS订阅链接"
+                        else onSave(type, cleanUrl, prefix.trim(), false)
                     }
-                ) { Text(if (saving) "保存中…" else "保存") }
+                }) { Text(if (saving) "保存中…" else "保存") }
             },
-            dismissButton = {
-                TextButton(enabled = !saving, onClick = onClose) { Text("取消") }
-            }
+            dismissButton = { TextButton(enabled = !saving, onClick = onClose) { Text("取消") } }
         )
     }
 
@@ -491,7 +486,7 @@ class MainActivity : ComponentActivity() {
                         }
                         var ok = 0
                         var failed = 0
-                        for (source in current.filter { it.enabled }) {
+                        for (source in current.filter { it.enabled && !it.inline }) {
                             try { uploadMobileBest(source, uaList.lines()); ok++ } catch (_: Exception) { failed++ }
                         }
                         val latest = readMobileSources()
@@ -578,7 +573,7 @@ class MainActivity : ComponentActivity() {
                     saving = addSaving,
                     error = addError,
                     onClose = { if (!addSaving) { addOpen = false; addError = null } },
-                    onSave = { type, url, prefix ->
+                    onSave = { type, url, prefix, pasteMode ->
                         if (!addSaving) {
                             if (base.isBlank() || token.isBlank()) {
                                 addError = "请先登录"
@@ -593,7 +588,8 @@ class MainActivity : ComponentActivity() {
                                     try {
                                         activeBase = savedBase
                                         activeToken = savedToken
-                                        if (targetType == "手机订阅") addMobile(url, prefix) else addCf(url, prefix)
+                                        if (pasteMode) addPastedSubscription(targetType, url, prefix)
+                                        else if (targetType == "手机订阅") addMobile(url, prefix) else addCf(url, prefix)
                                         // The write succeeded: close the form even if subsequent list refresh fails.
                                         var refreshed: List<Source>? = null
                                         try {
@@ -611,9 +607,9 @@ class MainActivity : ComponentActivity() {
                                             loading = false
                                             message = if (resultList != null) "已添加$targetType，已切换到$targetType" else "已添加$targetType，请点击刷新读取列表（KV同步可能有延迟），不要重复添加"
                                         }
-                                    } catch (_: Exception) {
+                                    } catch (e: Exception) {
                                         runOnUiThread {
-                                            addError = "添加失败，请检查登录状态、网络或重复来源；确认列表后再重试"
+                                            addError = if (e is IllegalArgumentException) e.message ?: "输入内容无效" else "添加失败或未确认，请检查网络、Worker版本并刷新列表核对后再试"
                                             addSaving = false
                                             loading = false
                                         }
@@ -726,7 +722,9 @@ class MainActivity : ComponentActivity() {
                     item { Button(enabled = !loading && !addSaving, onClick={addError=null;addOpen=true},modifier=Modifier.fillMaxWidth()){Text("添加订阅")} }
                     items(sources.filter { searchText.isBlank() || it.prefix.contains(searchText, true) }, key = { it.id }) { source ->
                         SourceCard(source, onUpload = {
-                            if (!loading && !addSaving) {
+                            if (source.inline) {
+                                message = "这是粘贴导入的静态快照，无需拉取；可在添加订阅中导入新内容"
+                            } else if (!loading && !addSaving) {
                                 activeBase = base; activeToken = token
                                 val candidates = uaList.lines()
                                 val requestedMode = mode
