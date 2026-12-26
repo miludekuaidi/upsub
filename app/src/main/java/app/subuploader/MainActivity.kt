@@ -635,9 +635,41 @@ class MainActivity : ComponentActivity() {
                             }) { Icon(Icons.Outlined.Search, "搜索前缀") }
                         }
                     )
+                },
+                bottomBar = {
+                    NavigationBar(containerColor = Color(0xFF172235)) {
+                        NavigationBarItem(
+                            selected = mode == "手机订阅",
+                            enabled = !loading && !addSaving,
+                            onClick = { mode = "手机订阅"; sources = mobileCache; message = "" },
+                            icon = { Icon(Icons.Outlined.CloudUpload, contentDescription = null) },
+                            label = { Text("手机订阅") }
+                        )
+                        NavigationBarItem(
+                            selected = mode == "CF订阅",
+                            enabled = !loading && !addSaving,
+                            onClick = { mode = "CF订阅"; sources = cfCache; message = "" },
+                            icon = { Icon(Icons.Outlined.Description, contentDescription = null) },
+                            label = { Text("CF订阅") }
+                        )
+                    }
+                },
+                floatingActionButtonPosition = FabPosition.End,
+                floatingActionButton = {
+                    FloatingActionButton(
+                        onClick = { if (!loading && !addSaving) reload(refreshTraffic = true) },
+                        containerColor = if (loading || addSaving) Color(0xFF465267) else Color(0xFF35D4C2),
+                        contentColor = Color(0xFF0B1220)
+                    ) {
+                        if (loading || addSaving) {
+                            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp, color = Color(0xFFB4BDCA))
+                        } else {
+                            Icon(Icons.Outlined.Refresh, contentDescription = "刷新当前订阅列表")
+                        }
+                    }
                 }
             ) { padding ->
-                LazyColumn(Modifier.fillMaxSize().background(Color(0xFF0B1220)).padding(padding), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                LazyColumn(Modifier.fillMaxSize().background(Color(0xFF0B1220)).padding(padding), contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 96.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     item {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = { configVisible = !configVisible }, modifier = Modifier.fillMaxWidth()) { Text(if (configVisible) "收起登录配置" else "登录") }
@@ -681,12 +713,6 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }, Modifier.fillMaxWidth()) { Text(if (loading) "处理中…" else "登录") }
                             }
-                        }
-                    }
-                    item {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(enabled = !loading && !addSaving, onClick = { if(mode=="手机订阅"){mode="CF订阅";sources=cfCache;message=if(cfCache.isEmpty())"CF列表尚未读取，请点击刷新" else "已切换到CF订阅（未刷新）"}else{mode="手机订阅";sources=mobileCache;message=if(mobileCache.isEmpty())"手机列表尚未读取，请点击刷新" else "已切换到手机订阅（未刷新）"} }, modifier = Modifier.weight(1f)) { Text("管理${if (mode == "手机订阅") "CF订阅" else "手机订阅"}") }
-                            OutlinedButton(enabled = !loading && !addSaving, onClick = { reload(refreshTraffic = true) }, modifier = Modifier.weight(1f)) { Icon(Icons.Outlined.Refresh, null); Text(" 刷新") }
                         }
                     }
                     item { SubscriptionSummaryCard(sources) }
