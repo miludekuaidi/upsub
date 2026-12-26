@@ -689,6 +689,7 @@ class MainActivity : ComponentActivity() {
                             OutlinedButton(enabled = !loading && !addSaving, onClick = { reload(refreshTraffic = true) }, modifier = Modifier.weight(1f)) { Icon(Icons.Outlined.Refresh, null); Text(" 刷新") }
                         }
                     }
+                    item { SubscriptionSummaryCard(sources) }
                     item { Text(message, color = Color(0xFF9BE7B3)) }
                     if(searchOpen) item { OutlinedTextField(searchText,{searchText=it},Modifier.fillMaxWidth(),label={Text("按前缀筛选")},singleLine=true) }
                     item { Button(enabled = !loading && !addSaving, onClick={addError=null;addOpen=true},modifier=Modifier.fillMaxWidth()){Text("添加订阅")} }
@@ -809,6 +810,58 @@ class MainActivity : ComponentActivity() {
                     val expiry = source.traffic?.optLong("expire", 0L) ?: 0L
                     Text("到期时间：${if (expiry > 0 && expiry <= Long.MAX_VALUE / 1000) chineseTime(expiry * 1000) else "上游未提供明确时间"}", style = MaterialTheme.typography.bodySmall)
 
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun SubscriptionSummaryCard(sources: List<Source>) {
+        val now = System.currentTimeMillis() / 1000L
+        val included = sources.filter { source ->
+            val expiry = source.traffic?.optLong("expire", 0L) ?: 0L
+            completeFlow(source.traffic) && (expiry <= 0L || expiry > now)
+        }
+        val total = included.sumOf { it.traffic!!.optDouble("total", 0.0) }
+        val used = included.sumOf { it.traffic!!.optDouble("used", 0.0) }
+        val valid = total.isFinite() && used.isFinite() && total > 0.0
+        val progress = if (valid) (used / total).coerceIn(0.0, 1.0).toFloat() else 0f
+        val nearest = sources.mapNotNull { source ->
+            val expiry = source.traffic?.optLong("expire", 0L) ?: 0L
+            if (expiry > now && expiry <= 8640000000000L) source to expiry else null
+        }.minByOrNull { it.second }
+        val expiredCount = sources.count {
+            val expiry = it.traffic?.optLong("expire", 0L) ?: 0L
+            expiry > 0L && expiry <= now
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
+                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("总流量", color = Color(0xFFB4BDCA))
+                        Text(if (valid) String.format(java.util.Locale.CHINA, "%.1f%%", used / total * 100.0) else "—")
+                    }
+                    Text(if (valid) "${formatBytes(used)} / ${formatBytes(total)}" else "暂无完整流量信息", style = MaterialTheme.typography.headlineSmall)
+                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth(), color = Color(0xFF35D4C2), trackColor = Color(0xFF465267))
+                    Text(if (valid) "剩余流量：${formatBytes((total - used).coerceAtLeast(0.0))}" else "点击订阅流量区域更新数据", color = Color(0xFFB4BDCA))
+                    Text("当前列表 · 已计入 ${included.size}/${sources.size} 个订阅 · 不含已到期及流量不完整项", style = MaterialTheme.typography.bodySmall, color = Color(0xFFB4BDCA))
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Card(modifier = Modifier.weight(1f), colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("订阅", color = Color(0xFFB4BDCA))
+                        Text("${sources.size}", style = MaterialTheme.typography.headlineMedium)
+                        Text("当前列表总数", style = MaterialTheme.typography.bodySmall, color = Color(0xFFB4BDCA))
+                    }
+                }
+                Card(modifier = Modifier.weight(1f), colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("最近到期", color = Color(0xFFB4BDCA))
+                        Text(nearest?.let { "${(it.second - now + 86399L) / 86400L} 天" } ?: "暂无", style = MaterialTheme.typography.headlineMedium)
+                        Text(nearest?.first?.let { source -> source.prefix.ifBlank { runCatching { URI(source.url).host }.getOrNull() ?: "订阅" } } ?: "无未来到期信息", style = MaterialTheme.typography.bodySmall, color = Color(0xFFB4BDCA))
+                        if (expiredCount > 0) Text("已到期 $expiredCount 个", style = MaterialTheme.typography.bodySmall, color = Color(0xFFF2A9D1))
+                    }
                 }
             }
         }
