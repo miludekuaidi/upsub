@@ -43,7 +43,8 @@ private data class Source(
     val isCf: Boolean = false,
     val queryTime: Long = 0L,
     val filterMatch: String = "",
-    val filterExclude: String = ""
+    val filterExclude: String = "",
+    val enabled: Boolean = true
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -783,7 +784,8 @@ class MainActivity : ComponentActivity() {
         onUpload: () -> Unit,
         onEdit: (String, String) -> Unit,
         onFilter: (String, String) -> Unit,
-        onDelete: () -> Unit
+        onDelete: () -> Unit,
+        onToggle: (Boolean) -> Unit
     ) {
         val total = source.traffic?.optDouble("total", 0.0) ?: 0.0
         val used = source.traffic?.optDouble("used", 0.0) ?: 0.0
@@ -804,15 +806,10 @@ class MainActivity : ComponentActivity() {
         }
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = source.prefix.ifBlank { host },
-                    modifier = Modifier.fillMaxWidth()
-                        .clickable(onClickLabel = if (editing) "收起编辑" else "编辑地址和前缀") {
-                            editing = !editing
-                        }
-                        .padding(vertical = 8.dp),
-                    fontWeight = FontWeight.Bold
-                )
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(text = source.prefix.ifBlank { host }, modifier = Modifier.weight(1f).clickable { editing = !editing }.padding(vertical = 8.dp), fontWeight = FontWeight.Bold, color = if (source.enabled) Color(0xFFF5F7FA) else Color(0xFF9299A5))
+                    Switch(checked = source.enabled, onCheckedChange = onToggle, colors = SwitchDefaults.colors(checkedThumbColor = Color(0xFF20C997), checkedTrackColor = Color(0xFF20C997).copy(alpha = 0.38f), uncheckedThumbColor = Color(0xFF686F7A), uncheckedTrackColor = Color(0xFF343B46)))
+                }
                 if (editing) {
                     var url by remember(source.url) { mutableStateOf(source.url) }
                     var prefix by remember(source.prefix) { mutableStateOf(source.prefix) }
@@ -832,7 +829,7 @@ class MainActivity : ComponentActivity() {
                     color = Color(0xFFB4BDCA), style = MaterialTheme.typography.bodySmall
                 )
                 Column(
-                    modifier = Modifier.fillMaxWidth().clickable(onClick = refresh),
+                    modifier = Modifier.fillMaxWidth().clickable(enabled = source.enabled, onClick = refresh),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     LinearProgressIndicator(
