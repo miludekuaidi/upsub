@@ -21,6 +21,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -197,7 +198,7 @@ class MainActivity : ComponentActivity() {
                 val wrapped = try { JSONObject(stored) } catch (_: Exception) { JSONObject().put("value", stored) }
                 val value = wrapped.optString("value", stored)
                 val cached = readCfCache(value)
-                add(Source("cf-$i", value, wrapped.optString("prefix", ""), 0, 0, cached?.optJSONObject("traffic"), stored, true, cached?.optLong("time") ?: 0L))
+                add(Source("cf-$i", value, wrapped.optString("prefix", ""), 0, 0, cached?.optJSONObject("traffic"), stored, true, cached?.optLong("time") ?: 0L, wrapped.optString("filterMatch"), wrapped.optString("filterExclude"), wrapped.optBoolean("enabled", true)))
             }
         }
     }
@@ -205,7 +206,7 @@ class MainActivity : ComponentActivity() {
     private fun sourceArray(array: JSONArray, cf: Boolean): List<Source> = buildList {
         for (i in 0 until array.length()) {
             val item = array.getJSONObject(i)
-            add(Source(item.optString("id"), item.optString("url"), item.optString("prefix"), item.optInt("nodeCount"), item.optLong("uploadedAt"), item.optJSONObject("traffic"), if (cf) item.toString() else "", cf, 0L, item.optString("filterMatch"), item.optString("filterExclude")))
+            add(Source(item.optString("id"), item.optString("url"), item.optString("prefix"), item.optInt("nodeCount"), item.optLong("uploadedAt"), item.optJSONObject("traffic"), if (cf) item.toString() else "", cf, 0L, item.optString("filterMatch"), item.optString("filterExclude"), item.optBoolean("enabled", true)))
         }
     }
 
@@ -310,11 +311,11 @@ class MainActivity : ComponentActivity() {
         return summary
     }
 
-    private fun updateMobile(source: Source, url: String, prefix: String, match: String, exclude: String) {
+    private fun updateMobile(source: Source, url: String, prefix: String, match: String, exclude: String, enabled: Boolean = source.enabled) {
         val next = url.trim()
         val target = URI(next)
         require(target.scheme?.lowercase() in listOf("http", "https") && !target.host.isNullOrBlank() && target.rawUserInfo == null) { "订阅地址无效" }
-        api("/api/mobile/update", JSONObject().put("id", source.id).put("url", next).put("prefix", prefix.trim()).put("filterMatch", match).put("filterExclude", exclude))
+        api("/api/mobile/update", JSONObject().put("id", source.id).put("url", next).put("prefix", prefix.trim()).put("filterMatch", match).put("filterExclude", exclude).put("enabled", enabled))
         recordUpdate(source, if (next == source.url) "手机订阅前缀已保存" else "手机订阅地址已更新，旧快照已清除")
     }
 
@@ -323,7 +324,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun currentCfIndex(source: Source): Int { val array=JSONArray(request(activeBase,"/api/list","GET",token=activeToken)); for(i in 0 until array.length()) if(array.optString(i)==source.stored)return i; throw Exception("CF订阅列表已变化，请先刷新") }
-    private fun updateCf(source: Source, url: String, prefix: String, match: String, exclude: String) {
+    private fun updateCf(source: Source, url: String, prefix: String, match: String, exclude: String, enabled: Boolean = source.enabled) {
         val next = url.trim()
         val target = URI(next)
         require(target.scheme?.lowercase() in listOf("http", "https") && !target.host.isNullOrBlank() && target.rawUserInfo == null) { "订阅地址无效" }
@@ -332,7 +333,7 @@ class MainActivity : ComponentActivity() {
             .put("value", source.stored)
             .put("url", next)
             .put("prefix", prefix.trim())
-            .put("filterMatch", match).put("filterExclude", exclude)
+            .put("filterMatch", match).put("filterExclude", exclude).put("enabled", enabled)
         // Never fall back to delete-and-add, even against an older Worker.
         val reply = api("/api/update-source", requestBody)
         check(reply.has("stored") && reply.has("prefix")) {
@@ -490,7 +491,7 @@ class MainActivity : ComponentActivity() {
                         }
                         var ok = 0
                         var failed = 0
-                        for (source in current) {
+                        for (source in current.filter { it.enabled }) {
                             try { uploadMobileBest(source, uaList.lines()); ok++ } catch (_: Exception) { failed++ }
                         }
                         val latest = readMobileSources()
@@ -503,7 +504,7 @@ class MainActivity : ComponentActivity() {
                     var failures = 0
                     val results = if (refreshTraffic && requestedMode == "CF订阅") {
                         data.map { source ->
-                            if (!source.url.startsWith("https://") && !source.url.startsWith("http://")) source else {
+                            if (!source.enabled || (!source.url.startsWith("https://") && !source.url.startsWith("http://"))) source else {
                                 try {
                                     val traffic = queryCfTraffic(source)
                                     successes++
@@ -761,6 +762,11 @@ class MainActivity : ComponentActivity() {
                             }
                         }, onFilter = { match, exclude ->
                             if (!loading && !addSaving) { activeBase = base; activeToken = token; loading = true; executor.execute { try { if (source.isCf) updateCf(source, source.url, source.prefix, match, exclude) else updateMobile(source, source.url, source.prefix, match, exclude); runOnUiThread { loading = false; reload() } } catch (e: Exception) { runOnUiThread { loading = false; message = "筛选保存失败：${e.message}" } } } }
+                        }, onToggle = { enabled ->
+                            if (!loading && !addSaving) {
+                                activeBase = base; activeToken = token; loading = true
+                                executor.execute { try { if (source.isCf) updateCf(source, source.url, source.prefix, source.filterMatch, source.filterExclude, enabled) else updateMobile(source, source.url, source.prefix, source.filterMatch, source.filterExclude, enabled); runOnUiThread { loading = false; reload() } } catch (e: Exception) { runOnUiThread { loading = false; message = "状态保存失败：${e.message}" } } }
+                            }
                         }, onDelete = {
                             if (!loading && !addSaving) {
                                 activeBase = base; activeToken = token; loading = true
@@ -804,7 +810,7 @@ class MainActivity : ComponentActivity() {
                 dismissButton = { TextButton(onClick = { confirming = false }) { Text("取消") } }
             )
         }
-        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
+        Card(modifier = Modifier.fillMaxWidth().alpha(if (source.enabled) 1f else 0.55f), colors = CardDefaults.cardColors(containerColor = Color(0xFF172235), contentColor = if (source.enabled) Color(0xFFF5F7FA) else Color(0xFF9299A5))) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(text = source.prefix.ifBlank { host }, modifier = Modifier.weight(1f).clickable { editing = !editing }.padding(vertical = 8.dp), fontWeight = FontWeight.Bold, color = if (source.enabled) Color(0xFFF5F7FA) else Color(0xFF9299A5))
@@ -826,7 +832,7 @@ class MainActivity : ComponentActivity() {
                 Text(
                     if (source.isCf) "查询时间：${if (source.queryTime > 0) chineseTime(source.queryTime) else "尚未查询"}"
                     else "快照节点：${source.nodeCount} · 上传时间：${if (source.uploadedAt > 0) chineseTime(source.uploadedAt) else "尚未上传"}",
-                    color = Color(0xFFB4BDCA), style = MaterialTheme.typography.bodySmall
+                    color = (if (source.enabled) Color(0xFFB4BDCA) else Color(0xFF9299A5)), style = MaterialTheme.typography.bodySmall
                 )
                 Column(
                     modifier = Modifier.fillMaxWidth().clickable(enabled = source.enabled, onClick = refresh),
@@ -834,13 +840,13 @@ class MainActivity : ComponentActivity() {
                 ) {
                     LinearProgressIndicator(
                         progress = { progress }, modifier = Modifier.fillMaxWidth(),
-                        color = Color(0xFF35D4C2), trackColor = Color(0xFF465267)
+                        color = if (source.enabled) Color(0xFF35D4C2) else Color(0xFF555B64), trackColor = if (source.enabled) Color(0xFF465267) else Color(0xFF292E36)
                     )
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(if (hasTraffic) "${formatBytes(used)} / ${formatBytes(total)}" else "尚无完整流量信息")
-                        if (hasTraffic) Text(String.format(java.util.Locale.CHINA, "%.1f%%", progress * 100), color = Color(0xFFF2A9D1), fontWeight = FontWeight.Bold)
+                        if (hasTraffic) Text(String.format(java.util.Locale.CHINA, "%.1f%%", progress * 100), color = if (source.enabled) Color(0xFFF2A9D1) else Color(0xFF9299A5), fontWeight = FontWeight.Bold)
                     }
-                    if (hasTraffic) Text("剩余：${formatBytes((total - used).coerceAtLeast(0.0))}", color = Color(0xFFB4BDCA))
+                    if (hasTraffic) Text("剩余：${formatBytes((total - used).coerceAtLeast(0.0))}", color = (if (source.enabled) Color(0xFFB4BDCA) else Color(0xFF9299A5)))
                     val expiry = source.traffic?.optLong("expire", 0L) ?: 0L
                     Text("到期时间：${if (expiry > 0 && expiry <= Long.MAX_VALUE / 1000) chineseTime(expiry * 1000) else "上游未提供明确时间"}", style = MaterialTheme.typography.bodySmall)
 
@@ -854,17 +860,17 @@ class MainActivity : ComponentActivity() {
         val now = System.currentTimeMillis() / 1000L
         val included = sources.filter { source ->
             val expiry = source.traffic?.optLong("expire", 0L) ?: 0L
-            completeFlow(source.traffic) && (expiry <= 0L || expiry > now)
+            source.enabled && completeFlow(source.traffic) && (expiry <= 0L || expiry > now)
         }
         val total = included.sumOf { it.traffic!!.optDouble("total", 0.0) }
         val used = included.sumOf { it.traffic!!.optDouble("used", 0.0) }
         val valid = total.isFinite() && used.isFinite() && total > 0.0
         val progress = if (valid) (used / total).coerceIn(0.0, 1.0).toFloat() else 0f
-        val nearest = sources.mapNotNull { source ->
+        val nearest = sources.filter { it.enabled }.mapNotNull { source ->
             val expiry = source.traffic?.optLong("expire", 0L) ?: 0L
             if (expiry > now && expiry <= 8640000000000L) source to expiry else null
         }.minByOrNull { it.second }
-        val expiredCount = sources.count {
+        val expiredCount = sources.filter { it.enabled }.count {
             val expiry = it.traffic?.optLong("expire", 0L) ?: 0L
             expiry > 0L && expiry <= now
         }
