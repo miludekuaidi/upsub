@@ -1,1226 +1,1175 @@
-// Cloudflare Worker — Mihomo 聚合订阅（新增 TUIC v5 分享链接）
-// KV: SUB_DB；环境变量: USERNAME、PASSWORD
-// 订阅路径保留原值；建议部署前自行更换，修改 SUB_PATH 即可。
-// 内置常见 Mihomo YAML 解析；多UA逐次选优；单文件无依赖。
-// 节点内的 YAML 锚点、标签和块字符串暂不支持。
-const SUB_PATH = "/sub/aurilin99";
-const LOCAL_PATH = "/sub/local";
-const LINK_PREFIXES = ["vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "hy2://", "anytls://", "mieru://", "tuic://", "http://", "https://"];
+package app.subuploader
 
-export default {
-  async fetch(request, env) {
-    try {
-      if (!env.SUB_DB || !env.USERNAME || !env.PASSWORD) {
-        return plain("请配置 SUB_DB KV 绑定，以及 USERNAME、PASSWORD 环境变量。", 500);
-      }
-      const url = new URL(request.url);
-      const path = url.pathname;
-      if (path === SUB_PATH || path === LOCAL_PATH) {
-        if (request.method !== "GET") return plain("Method Not Allowed", 405);
-        if (path === LOCAL_PATH) await markMobileRefreshRequest(env);
-        return await subscription(url, env, path === LOCAL_PATH);
-      }
-      if (path === "/login") {
-        if (request.method === "GET") return page(loginHtml());
-        if (request.method !== "POST") return plain("Method Not Allowed", 405);
-        const body = await request.json();
-        if (body.username !== env.USERNAME || body.password !== env.PASSWORD) {
-          return json({ ok: false, message: "用户名或密码错误" }, 401);
-        }
-        const token = await createSession(env.PASSWORD);
-        return json({ ok: true }, 200, {
-          "Set-Cookie": "token=" + token + "; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=86400"
-        });
-      }
-      const token = cookieValue(request.headers.get("Cookie") || "", "token");
-      if (!(await verifySession(token, env.PASSWORD))) {
-        if (path.startsWith("/api/")) return json({ ok: false, message: "请重新登录" }, 401);
-        return page(loginHtml());
-      }
-      if (request.method === "POST") {
-        const origin = request.headers.get("Origin");
-        if (origin && origin !== url.origin) return json({ ok: false, message: "禁止跨站请求" }, 403);
-      }
-      if(path==='/mobile' && request.method==='GET')return page(mobileHtml());
-      if(path==='/api/mobile/pending' && request.method==='GET'){
-        const pending=JSON.parse(await env.SUB_DB.get('mobile:refresh-request:v1')||'null');
-        return json({ok:true,pending:!!(pending&&Date.now()-pending.time<90000),requestedAt:pending?.time||null});
-      }
-      if(path.startsWith('/api/mobile/'))return await mobileAPI(request,env,url);
-      if (path === "/api/session" && request.method === "GET") return json({ ok: true });
-      if (path === "/" && request.method === "GET") return page(html(url.origin));
-      if(path==='/api/settings' && request.method==='GET')return json({ok:true,uaList:await globalUAs(env)});
-      if(path==='/api/settings' && request.method==='POST'){
-        const body=await request.json();let list;
-        try{list=normalizeUAList(body.uaList);}catch(_){return json({ok:false,message:'UA列表无效：最多12个，每个最多1024字符'},400);}
-        if(!list.length)return json({ok:false,message:'请至少填写一个UA'},400);
-        await env.SUB_DB.put('settings:globalUAList',JSON.stringify(list));
-        return json({ok:true,uaList:list,message:'全局UA已保存，所有订阅的节点和流量请求将使用此列表（KV同步可能有延迟）'});
-      }
-      if (path === "/api/list" && request.method === "GET") return json(await readNodes(env));
-      if (path === "/api/add" && request.method === "POST") {
-        const body = await request.json();
-        const raw = String(body.link || "").trim();
-        if (!raw) return json({ ok: false, message: "请输入节点或粘贴配置" }, 400);
-        if (raw.length > 2000000) return json({ ok: false, message: "单次内容不能超过200万字符" }, 413);
-        const prefix = normalizePrefix(body.prefix);
-        const parsed = parsePastedNodes(raw);
-        if(parsed.error)return json({ok:false,message:parsed.error},400);
-        const candidates = parsed.nodes.map(node => JSON.stringify(node));
-        // 原有分享链接 / 远程地址按行添加，独立于新增解析逻辑。
-        for (const line of raw.split(/\r?\n/).map(v => v.trim()).filter(Boolean)) {
-          if (LINK_PREFIXES.some(prefix => line.startsWith(prefix))) candidates.push(line);
-        }
-        // 额外兼容直接粘贴 Base64 分享链接订阅。
-        if (!candidates.length && !parsed.recognized) candidates.push(...extractLinks(raw));
-        const old = await readNodes(env);
-        const seen = new Set(old.map(storageKey));
-        let added = 0, duplicates = 0;
-        for (const candidate of candidates) {
-          const value = packEntry(candidate, prefix);
-          const key = storageKey(value);
-          if (seen.has(key)) { duplicates++; continue; }
-          seen.add(key);
-          old.push(value);
-          added++;
-        }
-        if (added) await env.SUB_DB.put("nodes", JSON.stringify(old));
-        return json({
-          ok: added > 0 || duplicates > 0,
-          added, duplicates, invalid: parsed.invalid,
-          message: "新增 " + added + " 个，重复 " + duplicates + " 个，未识别节点行 " + parsed.invalid + " 行" +
-            (!candidates.length ? "。未识别到有效节点。" : "")
-        });
-      }
-      if (path === '/api/source-log' && request.method === 'POST') {
-        const body=await request.json();
-        const nodes=await readNodes(env);
-        if(!Number.isInteger(body.index)||body.index<0||body.index>=nodes.length||nodes[body.index]!==body.value)return json({ok:false,message:'列表已变化，请刷新后重试'},409);
-        const stored=nodes[body.index];
-        if(!/^https?:\/\//.test(unpackEntry(stored).value))return json({ok:false,message:'只支持远程订阅'},400);
-        if(body.refresh===true){
-          const defaultUA=await getUpstreamUA(env);
-          const result=await fillSourceTraffic(stored,url.origin,env,defaultUA,await inspectSource(stored,url.origin,env,defaultUA));
-          await saveSourceLog(env,stored,result.log);
-          return json({ok:true,log:result.log});
-        }
-        const saved=await env.SUB_DB.get(await sourceLogKey(stored));
-        return json({ok:true,log:saved?JSON.parse(saved):null});
-      }
-      if (path === "/api/traffic" && request.method === "POST") {
-        const body = await request.json();
-        const nodes = await readNodes(env);
-        if (!Number.isInteger(body.index) || body.index < 0 || body.index >= nodes.length || nodes[body.index] !== body.value) return json({ok:false,message:"列表已变化，请刷新后重试"},409);
-        const entry = unpackEntry(nodes[body.index]);
-        if (!/^https?:\/\//.test(entry.value)) return json({ok:false,message:"只有远程订阅可以查询流量"},400);
-        const target = new URL(entry.value);
-        if (target.origin === url.origin && (target.pathname === SUB_PATH || target.pathname === LOCAL_PATH)) return json({ok:false,message:"不能查询自身聚合订阅"},400);
-        if(body.cached===true){const saved=await env.SUB_DB.get(await trafficCacheKey(nodes[body.index]));return json({ok:true,cached:!!saved,...(saved?JSON.parse(saved):{provided:false})});}
-        try { return json(await queryTrafficCandidates(nodes[body.index],url.origin,env)); }
-        catch(_){return json({ok:false,message:'流量查询失败'},502);}
-      }
-      if (path === "/api/source-vmess-tls" && request.method === "POST") {
-        const body=await request.json();
-        const nodes=await readNodes(env);
-        if(!Number.isInteger(body.index)||body.index<0||body.index>=nodes.length||nodes[body.index]!==body.value)return json({ok:false,message:"列表已变化，请刷新后重试"},409);
-        if(!["inherit","skip","verify"].includes(body.mode))return json({ok:false,message:"证书设置无效"},400);
-        const entry=unpackEntry(nodes[body.index]);
-        if(!/^https?:\/\//.test(entry.value))return json({ok:false,message:"此设置仅用于远程订阅来源"},400);
-        nodes[body.index]=packEntry(entry.value,entry.prefix,sourceUAs(entry)[0],"",body.mode,sourceUAs(entry));
-        await env.SUB_DB.put("nodes",JSON.stringify(nodes));
-        return json({ok:true,message:"已保存该来源VMess证书设置，请在客户端刷新聚合订阅"});
-      }
-      if (path === "/api/prefix" && request.method === "POST") {
-        const body = await request.json();
-        const nodes = await readNodes(env);
-        const prefix = normalizePrefix(body.prefix);
-        if (!Array.isArray(body.items) || !body.items.length) return json({ ok: false, message: "请选择条目" }, 400);
-        const indices = new Set();
-        for (const item of body.items) {
-          if (!item || !Number.isInteger(item.index) || item.index < 0 || item.index >= nodes.length || nodes[item.index] !== item.value) return json({ ok: false, message: "列表已变化，请刷新后重试" }, 409);
-          indices.add(item.index);
-        }
-        for (const index of indices) { const entry = unpackEntry(nodes[index]); nodes[index] = packEntry(entry.value, prefix, sourceUAs(entry)[0], "", entry.vmessTLS || "inherit", sourceUAs(entry)); }
-        await env.SUB_DB.put("nodes", JSON.stringify(nodes));
-        return json({ ok: true, message: "已为 " + indices.size + " 个条目" + (prefix ? "设置前缀：" + prefix : "清除前缀") });
-      }
-      if (path === "/api/delete-batch" && request.method === "POST") {
-        const body = await request.json();
-        const nodes = await readNodes(env);
-        if (!Array.isArray(body.items) || !body.items.length) return json({ ok: false, message: "请选择要删除的条目" }, 400);
-        const selected = new Map();
-        for (const item of body.items) {
-          if (!item || !Number.isInteger(item.index) || item.index < 0 || item.index >= nodes.length || typeof item.value !== "string" || nodes[item.index] !== item.value) {
-            return json({ ok: false, message: "列表已变化，请刷新后重新选择；本次未删除任何条目" }, 409);
-          }
-          selected.set(item.index, item.value);
-        }
-        const remaining = nodes.filter((_, index) => !selected.has(index));
-        await env.SUB_DB.put("nodes", JSON.stringify(remaining));
-        return json({ ok: true, deleted: selected.size, message: "已删除 " + selected.size + " 个条目" });
-      }
-      if (path === "/api/update-source" && request.method === "POST") {
-        const body = await request.json();
-        const nodes = await readNodes(env);
-        const edit = prepareCfSourceEdit(nodes, body, url.origin);
-        if (edit.error) return json({ok:false,message:edit.error}, edit.status);
-        if (edit.changed) {
-          const latest = await readNodes(env);
-          if (JSON.stringify(latest) !== JSON.stringify(nodes)) return json({ok:false,message:"列表已变化，本次未保存，请刷新后重试"},409);
-          await env.SUB_DB.put("nodes", JSON.stringify(edit.nodes));
-        }
-        return json({ok:true,stored:edit.stored,index:body.index,prefix:edit.prefix,addressChanged:edit.addressChanged,message:"订阅已原位保存"});
-      }
-      if (path === "/api/delete" && request.method === "POST") {
-        const body = await request.json();
-        const nodes = await readNodes(env);
-        if (!Number.isInteger(body.index) || body.index < 0 || body.index >= nodes.length) {
-          return json({ ok: false, message: "索引无效，请刷新列表" }, 400);
-        }
-        // 与页面条目比对，降低使用陈旧列表误删的风险。
-        if (typeof body.value === "string" && nodes[body.index] !== body.value) {
-          return json({ ok: false, message: "列表已变化，请刷新后重试" }, 409);
-        }
-        nodes.splice(body.index, 1);
-        await env.SUB_DB.put("nodes", JSON.stringify(nodes));
-        return json({ ok: true });
-      }
-      return plain("404", 404);
-    } catch (_) {
-      // 不输出节点密码、订阅URL或请求体到日志。
-      console.log("Worker request failed");
-      return json({ ok: false, message: "处理失败，请检查输入格式、KV绑定或稍后重试" }, 500);
+import android.os.Bundle
+import android.content.Context
+import android.graphics.Color as AndroidColor
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CloudUpload
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URI
+import java.util.concurrent.Executors
+
+private data class Source(
+    val id: String,
+    val url: String,
+    val prefix: String,
+    val nodeCount: Int,
+    val uploadedAt: Long,
+    val traffic: JSONObject?,
+    val stored: String = "",
+    val isCf: Boolean = false,
+    val queryTime: Long = 0L,
+    val filterMatch: String = "",
+    val filterExclude: String = ""
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+class MainActivity : ComponentActivity() {
+    private val executor = Executors.newSingleThreadExecutor()
+    private val prefs by lazy { getSharedPreferences("compose_session", Context.MODE_PRIVATE) }
+    private var activeBase = ""
+    private var activeToken = ""
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = AndroidColor.rgb(11, 18, 32)
+        window.navigationBarColor = AndroidColor.rgb(11, 18, 32)
+        setContent { SubscriptionUploaderApp() }
     }
-  }
-};
 
-function parseSubscriptionTraffic(header) {
-  const fields = Object.create(null);
-  for (const part of String(header || '').split(';')) {
-    const match = part.trim().match(/^(upload|download|total|expire)\s*=\s*(\d+(?:\.\d+)?)$/i);
-    if (match) {
-      const n = Number(match[2]);
-      if (Number.isFinite(n) && n >= 0) fields[match[1].toLowerCase()] = n;
+    private fun normalizedBase(value: String): String {
+        val uri = URI(value.trim())
+        require(uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()) { "CF管理地址必须为HTTPS" }
+        require(uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null && (uri.path.isNullOrEmpty() || uri.path == "/")) { "请填写CF根地址，不带路径或参数" }
+        return "https://" + uri.rawAuthority
     }
-  }
-  const upload = fields.upload ?? null;
-  const download = fields.download ?? null;
-  const total = fields.total ?? null;
-  const used = upload !== null && download !== null ? upload + download : null;
-  const remaining = total !== null && total > 0 && used !== null ? Math.max(0, total - used) : null;
-  const expire = fields.expire && fields.expire * 1000 <= 8640000000000000 ? fields.expire : null;
-  return { upload, download, total, used, remaining, expire };
-}
 
-function json(value, status = 200, extra = {}) {
-  return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json;charset=utf-8", "Cache-Control": "no-store", ...extra } });
-}
-function plain(value, status = 200) {
-  return new Response(value, { status, headers: { "content-type": "text/plain;charset=utf-8", "Cache-Control": "no-store" } });
-}
-function page(value) {
-  return new Response(value, { headers: { "content-type": "text/html;charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" } });
-}
-async function readNodes(env) {
-  const value = JSON.parse(await env.SUB_DB.get("nodes") || "[]");
-  if (!Array.isArray(value) || value.some(item => typeof item !== "string")) throw new Error("Invalid KV data");
-  return value;
-}
-
-// 登录态用 HMAC 签名，不将管理员密码放入 Cookie。
-function cookieValue(cookie, name) {
-  for (const part of cookie.split(";")) {
-    const index = part.indexOf("=");
-    if (index >= 0 && part.slice(0, index).trim() === name) return part.slice(index + 1).trim();
-  }
-  return "";
-}
-async function sessionSignature(payload, password) {
-  const encoder = new TextEncoder();
-  const key = await crypto.subtle.importKey("raw", encoder.encode(password), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode("mihomo-session:" + payload)));
-  return Array.from(signature, value => value.toString(16).padStart(2, "0")).join("");
-}
-async function createSession(password) {
-  const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
-  const payload = Math.floor(Date.now() / 1000 + 86400) + "." + nonce;
-  return payload + "." + await sessionSignature(payload, password);
-}
-async function verifySession(token, password) {
-  const parts = token.split(".");
-  if (parts.length !== 3 || !/^\d+$/.test(parts[0]) || !/^[a-f0-9]{32}$/.test(parts[1]) || !/^[a-f0-9]{64}$/.test(parts[2])) return false;
-  const expiry = Number(parts[0]);
-  const now = Date.now() / 1000;
-  if (expiry <= now || expiry > now + 86460) return false;
-  const expected = await sessionSignature(parts[0] + "." + parts[1], password);
-  let mismatch = 0;
-  for (let i = 0; i < expected.length; i++) mismatch |= expected.charCodeAt(i) ^ parts[2].charCodeAt(i);
-  return mismatch === 0;
-}
-
-// 新增导入：完整保留对象内的协议参数，不把它们反向转换成分享链接。
-function validNode(node) {
-  return !!(node && typeof node === "object" && !Array.isArray(node) &&
-    typeof node.type === "string" && node.type.trim() &&
-    typeof node.server === "string" && node.server.trim() &&
-    Number.isInteger(Number(node.port)) && Number(node.port) > 0 && Number(node.port) <= 65535);
-}
-function parseNodeYaml(text) {
-  let steps = 0;
-  function tick() { if (++steps > 200000) throw new Error('YAML complexity limit'); }
-  function stripComment(s) {
-    let quote = '', escaped = false;
-    for (let i = 0; i < s.length; i++) {
-      const c = s[i];
-      if (quote) {
-        if (quote === '"' && escaped) { escaped = false; continue; }
-        if (quote === '"' && c === '\\') { escaped = true; continue; }
-        if (c === quote) { if (quote === "'" && s[i+1] === "'") { i++; continue; } quote = ''; }
-      } else if (c === '"' || c === "'") quote = c;
-      else if (c === '#' && (i === 0 || /\s/.test(s[i-1]))) return s.slice(0,i).trimEnd();
+    private fun secureKey(): javax.crypto.SecretKey {
+        val store = java.security.KeyStore.getInstance("AndroidKeyStore")
+        store.load(null)
+        val alias = "compose-login-v1"
+        if (!store.containsAlias(alias)) {
+            val generator = javax.crypto.KeyGenerator.getInstance(android.security.keystore.KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            generator.init(android.security.keystore.KeyGenParameterSpec.Builder(alias, android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE).build())
+            generator.generateKey()
+        }
+        return store.getKey(alias, null) as javax.crypto.SecretKey
     }
-    return s.trimEnd();
-  }
-  function splitKey(s) {
-    let quote = '', escaped = false, depth = 0;
-    for (let i=0;i<s.length;i++) {
-      const c=s[i];
-      if(quote){if(quote==='"'&&escaped){escaped=false;continue;}if(quote==='"'&&c==='\\'){escaped=true;continue;}if(c===quote){if(quote==="'"&&s[i+1]==="'"){i++;continue;}quote='';}continue;}
-      if(c==='"'||c==="'")quote=c;
-      else if(c==='{'||c==='[')depth++;
-      else if(c==='}'||c===']')depth--;
-      else if(c===':'&&depth===0&&(i+1===s.length||/\s/.test(s[i+1])))return [s.slice(0,i).trim(),s.slice(i+1).trim()];
+
+    private fun writeCredentials(server: String, user: String, pass: String, cookie: String) {
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, secureKey())
+        val data = JSONObject().put("base", server).put("user", user).put("password", pass).put("token", cookie).toString()
+        val encrypted = android.util.Base64.encodeToString(cipher.doFinal(data.toByteArray(Charsets.UTF_8)), android.util.Base64.NO_WRAP)
+        val iv = android.util.Base64.encodeToString(cipher.iv, android.util.Base64.NO_WRAP)
+        check(prefs.edit().putString("credentials-v1", encrypted).putString("credentials-iv-v1", iv)
+            .putString("base", server).putString("username", user).remove("token").commit()) { "登录成功，但无法保存凭据" }
     }
-    return null;
-  }
-  function scalar(s) {
-    if (/^[&*!|>]/.test(s) || s === '<<') throw new Error('Unsupported YAML feature');
-    if (/^(null|~)$/i.test(s) || s==='') return null;
-    if (/^(true|false)$/i.test(s)) return s.toLowerCase()==='true';
-    // Preserve leading zeros and large integer identifiers rather than lose data.
-    if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(s)) {
-      const n=Number(s);if(Number.isFinite(n)&&(!Number.isInteger(n)||Number.isSafeInteger(n)))return n;
-    }
-    return s;
-  }
-  function flow(source) {
-    let p=0;
-    function ws(){while(/\s/.test(source[p]||'')&&p<source.length)p++;}
-    function quoted(){const q=source[p++];let result='';while(p<source.length){tick();const c=source[p++];if(c===q){if(q==="'"&&source[p]==="'"){result+="'";p++;continue;}return result;}if(c==='\\'&&q==='"'){const escape=source[p++];const escapes={'0':'\0',a:'\x07',b:'\b',t:'\t',n:'\n',v:'\v',f:'\f',r:'\r',e:'\x1b',' ':' ','"':'"','/':'/','\\':'\\',N:'\u0085',_:'\u00a0',L:'\u2028',P:'\u2029'};if(Object.prototype.hasOwnProperty.call(escapes,escape))result+=escapes[escape];else if('xuU'.includes(escape||'?')){const count=escape==='x'?2:escape==='u'?4:8;const hex=source.slice(p,p+count);if(!new RegExp('^[0-9a-fA-F]{'+count+'}$').test(hex))throw new Error('Invalid escape');result+=String.fromCodePoint(parseInt(hex,16));p+=count;}else throw new Error('Unsupported escape');}else result+=c;}throw new Error('Unclosed quote');}
-    function value(depth=0){tick();if(depth>48)throw new Error('YAML depth');ws();const c=source[p];if(c==='"'||c==="'")return quoted();if(c==='{'){p++;const out=Object.create(null);ws();while(source[p]!=='}'){if(p>=source.length)throw new Error('Unclosed map');ws();let key;if(source[p]==='"'||source[p]==="'")key=quoted();else{const start=p;while(p<source.length&&source[p]!==':')p++;key=source.slice(start,p).trim();}ws();if(source[p++]!==':'||!key||Object.prototype.hasOwnProperty.call(out,key)||key==='<<')throw new Error('Invalid key');out[key]=value(depth+1);ws();if(source[p]===','){p++;ws();}else if(source[p]!=='}')throw new Error('Expected comma');}p++;return out;}if(c==='['){p++;const out=[];ws();while(source[p]!==']'){if(p>=source.length)throw new Error('Unclosed list');out.push(value(depth+1));ws();if(source[p]===','){p++;ws();}else if(source[p]!==']')throw new Error('Expected comma');}p++;return out;}const start=p;while(p<source.length&&!',]}'.includes(source[p]))p++;const token=source.slice(start,p).trim();return scalar(token);}
-    const result=value();ws();if(p!==source.length)throw new Error('Trailing YAML');return result;
-  }
-  const rows=[];
-  let pending='',pendingIndent=0;
-  function balance(s){let q='',esc=false,n=0;for(let i=0;i<s.length;i++){const c=s[i];if(q){if(q==='"'&&esc){esc=false;continue;}if(q==='"'&&c==='\\'){esc=true;continue;}if(c===q){if(q==="'"&&s[i+1]==="'"){i++;continue;}q='';}}else if(c==='"'||c==="'")q=c;else if(c==='{'||c==='[')n++;else if(c==='}'||c===']')n--;}if(n<0)throw new Error('Unbalanced YAML');return n>0||!!q;}
-  for(const raw of text.replace(/^\uFEFF/,'').split(/\r?\n/)){
-    if(/^\s*\t/.test(raw))throw new Error('Tabs in YAML indentation');
-    const cleaned=stripComment(raw);if(!cleaned.trim()||/^\s*(---|\.\.\.)\s*$/.test(cleaned))continue;
-    const indent=cleaned.length-cleaned.trimStart().length;
-    if(pending)pending+=' '+cleaned.trim();else{pending=cleaned.trim();pendingIndent=indent;}
-    if(balance(pending))continue;
-    rows.push({indent:pendingIndent,text:pending});pending='';
-  }
-  if(pending)throw new Error('Incomplete YAML');
-  let pos=0;
-  function keyValue(target,keyRaw,val){let key=keyRaw;if(key.startsWith('"')||key.startsWith("'"))key=flow(key);if(typeof key!=='string'||!key||key==='<<'||Object.prototype.hasOwnProperty.call(target,key))throw new Error('Invalid or duplicate YAML key');target[key]=val;}
-  function block(indent,depth=0){tick();if(depth>48)throw new Error('YAML depth');const list=/^-(?:\s|$)/.test(rows[pos].text);const out=list?[]:Object.create(null);
-    while(pos<rows.length&&rows[pos].indent===indent){tick();const row=rows[pos++];if(list){if(!/^-(?:\s|$)/.test(row.text))throw new Error('Mixed list/map');const item=row.text.replace(/^-(?:\s|$)/,'').trim();if(!item){out.push(pos<rows.length&&rows[pos].indent>indent?block(rows[pos].indent,depth+1):null);continue;}const pair=splitKey(item);if(pair&&!item.startsWith('{')&&!item.startsWith('[')){const map=Object.create(null);const mapIndent=indent+2;if(pair[1])keyValue(map,pair[0],flow(pair[1]));else keyValue(map,pair[0],pos<rows.length&&rows[pos].indent>mapIndent?block(rows[pos].indent,depth+1):null);if(pos<rows.length&&rows[pos].indent>indent){const continuation=block(rows[pos].indent,depth+1);if(Array.isArray(continuation))throw new Error('Invalid map continuation');for(const k of Object.keys(continuation))keyValue(map,k,continuation[k]);}out.push(map);}else out.push(flow(item));}else{const pair=splitKey(row.text);if(!pair)throw new Error('Expected mapping');let val;if(pair[1])val=flow(pair[1]);else if(pos<rows.length&&(rows[pos].indent>indent||(rows[pos].indent===indent&&/^-(?:\s|$)/.test(rows[pos].text))))val=block(rows[pos].indent,depth+1);else val=null;keyValue(out,pair[0],val);}}
-    return out;
-  }
-  if(!rows.length)return null;
-  if(rows.length===1&&/^[{[]/.test(rows[0].text))return flow(rows[0].text);
-  const result=block(rows[0].indent);if(pos!==rows.length)throw new Error('Invalid indentation');return result;
-}
 
-function parsePastedNodes(raw) {
-  const text=String(raw||'').replace(/^\uFEFF/,'').trim();
-  const recognized=/^\s*(?:proxies\s*:|name\s*:|type\s*:|server\s*:|mixed-port\s*:)/m.test(text)||/^[\[{]/.test(text)||/^\s*-\s+(?:\{|name\s*:|type\s*:|server\s*:)/m.test(text);
-  if(!recognized)return {nodes:[],invalid:0,recognized:false};
-  try{
-    let data;try{data=JSON.parse(text);}catch(_){
-      // 只解析 proxies 块：避免上游 DNS、规则、锚点等无关设置影响节点读取。
-      const lines=text.split(/\r?\n/);const section=lines.findIndex(line=>/^proxies\s*:/.test(line));
-      let input=text;
-      if(section>=0){let end=section+1;while(end<lines.length){const line=lines[end];if(line.trim()&&!/^\s/.test(line)&&!/^#/.test(line)&&!/^-\s/.test(line))break;end++;}input=lines.slice(section,end).join('\n');}
-      data=parseNodeYaml(input);
-    }
-    const items=Array.isArray(data)?data:data&&Array.isArray(data.proxies)?data.proxies:validNode(data)?[data]:null;
-    if(!items)throw new Error('No proxies');
-    return {nodes:items.filter(validNode),invalid:items.filter(v=>!validNode(v)).length,recognized:true};
-  }catch(_){return {nodes:[],invalid:1,recognized:true,error:'YAML解析失败：请检查内容是否截断、缩进、重复键；此单文件版不支持锚点、标签或 |/> 块字符串'};}
-}
+    private fun readCredentials(): JSONObject? = try {
+        val saved = prefs.getString("credentials-v1", null)
+        if (saved == null) null else {
+            val iv = prefs.getString("credentials-iv-v1", null) ?: error("Missing IV")
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, secureKey(), javax.crypto.spec.GCMParameterSpec(128, android.util.Base64.decode(iv, android.util.Base64.DEFAULT)))
+            JSONObject(String(cipher.doFinal(android.util.Base64.decode(saved, android.util.Base64.DEFAULT)), Charsets.UTF_8))
+        }
+    } catch (_: Exception) { null }
 
-function stableStringify(value) {
-  if (Array.isArray(value)) return "[" + value.map(stableStringify).join(",") + "]";
-  if (value && typeof value === "object") return "{" + Object.keys(value).sort().map(key => JSON.stringify(key) + ":" + stableStringify(value[key])).join(",") + "}";
-  return JSON.stringify(value);
-}
-function normalizePrefix(value) {
-  const prefix = String(value || "").trim().replace(/[：:]+$/, "").trim();
-  if (prefix.length > 100 || /[\r\n\u0000-\u001f]/.test(prefix)) throw new Error("Invalid prefix");
-  return prefix;
-}
-function unpackEntry(value) {
-  try {
-    const data = JSON.parse(value);
-    if (data && data.kind === "mihomo-prefixed-entry-v1" && typeof data.value === "string" && typeof data.prefix === "string") return data;
-  } catch (_) {}
-  return { value, prefix: "" };
-}
-function normalizeUAList(value) {
-  const values=Array.isArray(value)?value:String(value||'').split(String.fromCharCode(10));
-  const list=[...new Set(values.map(v=>String(v).trim()).filter(Boolean))];
-  if(list.length>12||list.some(v=>!validUA(v)))throw new Error('UA列表无效：最多12个，每个最多1024字符且不能包含控制字符');
-  return list;
-}
-function packEntry(value, prefix, ua = '', trafficUA = '', vmessTLS = 'inherit', uaList = null) {
-  const list = normalizeUAList(uaList && uaList.length ? uaList : ua);
-  return prefix || list.length || trafficUA || vmessTLS !== 'inherit' ? JSON.stringify({kind:'mihomo-prefixed-entry-v1',value,prefix,...(list.length?{ua:list[0],uaList:list}:{}),...(trafficUA?{trafficUA}:{}),...(vmessTLS !== 'inherit'?{vmessTLS}:{})}) : value;
-}
-function applySourceVmessTLS(node, entry) {
-  if (node.type !== "vmess" || node.tls !== true) return node;
-  if (entry.vmessTLS === "skip") return {...node,"skip-cert-verify":true};
-  if (entry.vmessTLS === "verify") return {...node,"skip-cert-verify":false};
-  return node;
-}
-function validUA(ua) {
-  return typeof ua === "string" && ua.length <= 1024 && !/[\u0000-\u001f\u007f]/.test(ua) && !/^User-Agent:/i.test(ua);
-}
-function sourceFilter(node, source) {
-  const match=String(source.filterMatch||"").trim(), exclude=String(source.filterExclude||"").trim();
-  const name=String(node.name||node.type+"-"+node.server);
-  try { if(match && !new RegExp(match,"i").test(name)) return false; if(exclude && new RegExp(exclude,"i").test(name)) return false; } catch (_) { return true; }
-  return true;
-}
-function prefixNode(node, prefix) {
-  return prefix ? { ...node, name: prefix + "：" + (node.name || node.type + "-" + node.server) } : node;
-}
-function storageKey(value) {
-  const entry = unpackEntry(value);
-  try { const node = JSON.parse(entry.value); if (validNode(node)) return stableStringify({ node, prefix: entry.prefix }); } catch (_) {}
-  return stableStringify(entry);
-}
-function safeBase64Decode(value) {
-  try {
-    let text = value.replace(/\s/g, "").replace(/-/g, "+").replace(/_/g, "/");
-    while (text.length % 4) text += "=";
-    return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(atob(text), ch => ch.charCodeAt(0)));
-  } catch (_) { return value; }
-}
-function extractLinks(raw) {
-  let text = String(raw || "").trim();
-  if (!text.includes("://")) text = safeBase64Decode(text);
-  return [...new Set(text.match(/(?:vless|vmess|trojan|ss|hysteria2|hy2|anytls|mieru|tuic):\/\/[^\s]+/g) || [])];
-}
-
-function trafficSummary(records,count){const known=records.filter(completeTraffic);const total=known.reduce((a,r)=>a+r.total,0);const remaining=known.reduce((a,r)=>a+Math.max(0,r.total-r.used),0);return {total,remaining,used:total-remaining,known:known.length,count,complete:count>0&&known.length===count};}
-function trafficNoticeNodes(summary,existing){const suffix=summary.complete?'':'（部分统计 '+summary.known+'/'+summary.count+' 来源）';const format=n=>(n/1073741824).toFixed(2)+' GiB';const labels=summary.known?['📊 合计剩余流量：'+format(summary.remaining)+suffix,'📦 合计总流量：'+format(summary.total)+suffix]:['📊 合计剩余流量：数据不足','📦 合计总流量：数据不足'];const names=new Set(existing.map(n=>n.name));return labels.map(label=>{let name=label,i=2;while(names.has(name))name=label+' ('+(i++)+')';names.add(name);return {name,type:'ss',server:'127.0.0.1',port:1,cipher:'aes-128-gcm',password:'display-only',udp:false};});}
-async function sourceLogKey(value) {
-  const bytes = new TextEncoder().encode(value);
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-  return 'source-log:' + Array.from(digest, b=>b.toString(16).padStart(2,'0')).join('');
-}
-async function saveSourceLog(env, stored, log) {
-  try { await env.SUB_DB.put(await sourceLogKey(stored), JSON.stringify(log), {expirationTtl:604800}); }
-  catch (_) { /* 日志写入失败不阻断订阅 */ }
-}
-function completeTraffic(t) { return !!t && Number.isFinite(t.total) && t.total > 0 && Number.isFinite(t.used) && t.used >= 0; }
-async function inspectSourceSingle(stored, origin, env, defaultUA, requestedUA) {
-  const entry=unpackEntry(stored);
-  const started=Date.now();
-  const log={time:started,ms:0,http:null,format:'未知',extracted:0,converted:0,skipped:0,protocols:{},warnings:[],error:null,ua:requestedUA||defaultUA||'mihomo',redirected:false};
-  let traffic=null;
-  const finish=(nodes=[])=>{log.ms=Date.now()-started;return {nodes,traffic,log};};
-  try {
-    const target=new URL(entry.value);
-    if(!['http:','https:'].includes(target.protocol)){log.error='不是HTTP/HTTPS订阅';return finish();}
-    if(target.origin===origin&&(target.pathname===SUB_PATH||target.pathname===LOCAL_PATH)){log.error='来源指向自身聚合订阅';return finish();}
-    const response=await fetch(entry.value,{headers:{'User-Agent':log.ua,'Accept':'text/plain, text/yaml, application/json, */*'},signal:AbortSignal.timeout(15000)});
-    log.http=response.status;log.redirected=response.redirected;
-    if(!response.ok){log.error='上游返回HTTP '+response.status;if(response.body)try{await response.body.cancel();}catch(_){}return finish();}
-    traffic=parseSubscriptionTraffic(response.headers.get('subscription-userinfo'));
-    const text=(await response.text()).trim();
-    if(!text){log.error='上游返回空内容';return finish();}
-    if(/^\s*(?:<!doctype html|<html)/i.test(text)){log.format='HTML';log.error='上游返回网页而非节点订阅，可能是登录页或访问验证页';return finish();}
-    let candidates=[];
-    if(/^\s*proxies\s*:/m.test(text)||/^[\[{]/.test(text)) {
-      log.format='YAML / JSON';
-      const parsed=parsePastedNodes(text);
-      candidates=parsed.nodes;log.skipped+=parsed.invalid||0;
-      if(parsed.error)log.error=parsed.error;
-    } else {
-      const decoded=text.includes('://')?text:safeBase64Decode(text);
-      log.format=decoded===text?'明文链接 / 未知':'Base64链接';
-      candidates=extractLinks(text);
-      const counts=Object.create(null);
-      for(const m of decoded.matchAll(/\b([a-z][a-z0-9+.-]*):\/\/[^\s]+/gi)){const p=m[1].toLowerCase();counts[p]=(counts[p]||0)+1;}
-      log.detectedProtocols=counts;
-      const allowed=['vless','vmess','trojan','ss','hysteria2','hy2','anytls','mieru','tuic'];
-      for(const [protocol,count] of Object.entries(counts))if(!allowed.includes(protocol)&&!['http','https'].includes(protocol))log.warnings.push('未支持的链接协议 '+protocol+'：'+count+' 条');
-    }
-    log.extracted=candidates.length;
-    const nodes=[];
-    for(const candidate of candidates){
-      try{
-        const node=typeof candidate==='string'?parseShareLink(candidate):candidate;
-        if(!validNode(node))throw new Error('Invalid node');
-        nodes.push(prefixNode(applySourceVmessTLS(node,entry),entry.prefix));
-        log.protocols[node.type]=(log.protocols[node.type]||0)+1;
-        if(/客户端.{0,3}不支持|client.{0,3}not supported/i.test(node.name||''))log.warnings.push('上游节点名称包含“客户端不支持”；这是上游提示，不是本脚本的协议检测结果');
-      }catch(_){log.skipped++;}
-    }
-    log.vmessTLS=entry.vmessTLS || "inherit";
-    log.converted=nodes.length;
-    log.warnings=[...new Set(log.warnings)];
-    if(!nodes.length&&!log.error)log.error='没有得到可用节点：响应格式不支持、节点参数异常或返回的不是有效订阅';
-    return finish(nodes);
-  } catch(error){log.error=error&&['TimeoutError','AbortError'].includes(error.name)?'上游请求超时（15秒）':'上游请求或解析异常（未记录URL及原始响应，避免泄露凭证）';return finish();}
-}
-
-// All subscription requests use globalUAs(env). Legacy per-source fields are retained only for storage compatibility.
-function sourceUAs(entry) {
-  const nodeList = entry.uaList && entry.uaList.length ? entry.uaList : entry.ua ? [entry.ua] : [];
-  const list = normalizeUAList([...nodeList, ...(entry.trafficUA ? [entry.trafficUA] : [])]);
-  return list.length ? list : ['mihomo'];
-}
-async function globalUAs(env) {
-  const saved=await env.SUB_DB.get('settings:globalUAList');
-  if(saved!==null){const list=normalizeUAList(JSON.parse(saved));if(list.length)return list;}
-  const legacy=await env.SUB_DB.get('settings:upstreamUA');
-  return legacy?normalizeUAList(legacy):['mihomo','clash-verge/v2.3.5','clash.meta','clash'];
-}
-async function getUpstreamUA(env) { return (await globalUAs(env))[0]; }
-async function trafficCacheKey(stored) { return (await sourceLogKey(stored)) + ':traffic'; }
-async function cacheTraffic(env, stored, data) {
-  if (!completeTraffic(data)) return;
-  try { await env.SUB_DB.put(await trafficCacheKey(stored), JSON.stringify(data), {expirationTtl:604800}); } catch (_) {}
-}
-function trafficState(traffic) {
-  if (completeTraffic(traffic)) return '完整流量信息';
-  return traffic && Object.values(traffic).some(v=>v!==null) ? '流量数据不完整' : '未提供流量信息';
-}
-async function queryTrafficCandidates(stored, origin, env) {
-  const entry=unpackEntry(stored), attempts=[];
-  const target=new URL(entry.value);
-  if(!['http:','https:'].includes(target.protocol) || (target.origin===origin&&(target.pathname===SUB_PATH||target.pathname===LOCAL_PATH))) throw new Error('Invalid source');
-  for(const ua of await globalUAs(env)) {
-    const attempt={ua,http:null,state:''};attempts.push(attempt);
-    try {
-      const response=await fetch(entry.value,{headers:{'User-Agent':ua,'Accept':'text/plain, text/yaml, application/json, */*'},signal:AbortSignal.timeout(15000)});
-      attempt.http=response.status;
-      const header=response.headers.get('subscription-userinfo');
-      if(response.body)try{await response.body.cancel();}catch(_){}
-      if(!response.ok){attempt.state='HTTP '+response.status;continue;}
-      const traffic=parseSubscriptionTraffic(header);
-      attempt.state=trafficState(traffic);
-      if(completeTraffic(traffic)) {
-        const data={ok:true,provided:true,...traffic,checkedAt:Date.now(),selectedUA:ua,attempts};
-        await cacheTraffic(env,stored,data);
-        return data;
-      }
-    }catch(_){attempt.state='请求超时或网络异常';}
-  }
-  return {ok:true,provided:false,checkedAt:Date.now(),selectedUA:null,attempts,message:'所有候选UA均未返回可计算的完整流量信息'};
-}
-async function fillSourceTraffic(stored, origin, env, defaultUA, inspected) {
-  // inspectSource already reuses traffic headers from all candidate responses.
-  return inspected;
-}
-async function inspectSource(stored, origin, env, defaultUA) {
-  const started=Date.now(), attempts=[], results=[];
-  let best=null;
-  for(const ua of await globalUAs(env)) {
-    const result=await inspectSourceSingle(stored,origin,env,'mihomo',ua);
-    results.push(result);
-    attempts.push({ua,http:result.log.http,extracted:result.log.extracted,converted:result.log.converted,skipped:result.log.skipped,protocols:result.log.protocols,error:result.log.error,trafficState:trafficState(result.traffic)});
-    if(!best || result.nodes.length>best.nodes.length)best=result;
-  }
-  const trafficResult=completeTraffic(best.traffic)?best:results.find(result=>completeTraffic(result.traffic));
-  best.log.uaAttempts=attempts;
-  best.log.selectedUA=best.log.ua;
-  best.log.uaSelection='按转换成功节点数最多选择；相同数量使用候选列表中靠前的UA';
-  best.log.ms=Date.now()-started;
-  if(trafficResult) {
-    const traffic=trafficResult.traffic;
-    best.traffic=traffic;
-    best.log.trafficCheck={state:'从候选响应中取得完整流量信息',ua:trafficResult.log.ua,attempts:attempts.map(a=>({ua:a.ua,http:a.http,state:a.trafficState}))};
-    await cacheTraffic(env,stored,{ok:true,provided:true,...traffic,checkedAt:Date.now(),selectedUA:trafficResult.log.ua,attempts:best.log.trafficCheck.attempts});
-  }else{
-    best.log.trafficCheck={state:'所有候选UA均未返回完整流量信息',ua:null,attempts:attempts.map(a=>({ua:a.ua,http:a.http,state:a.trafficState}))};
-  }
-  return best;
-}
-
-async function markMobileRefreshRequest(env){
-  const key='mobile:refresh-request:v1';
-  const now=Date.now();
-  const current=JSON.parse(await env.SUB_DB.get(key)||'null');
-  // A 30 second window coalesces repeated proxy refresh requests.
-  if(current&&now-current.time<30000)return current;
-  const next={time:now};
-  await env.SUB_DB.put(key,JSON.stringify(next),{expirationTtl:90});
-  return next;
-}
-
-async function subscription(url, env, localOnly = false) {
-  const items = localOnly ? [] : await readNodes(env);
-  const upstreamUA = localOnly ? "" : await getUpstreamUA(env);
-  const all = [];
-  const trafficRecords=[];const trafficSources=new Set();
-  const mobileTrafficReport=[];
-  let failedSources = 0, invalid = 0;
-  for (const stored of items) {
-    const entry = unpackEntry(stored);
-    const item = entry.value;
-    const append = values => {
-      for (const value of values) {
+    private fun openSession(server: String, user: String, pass: String): String {
+        val connection = URL(server + "/login").openConnection() as HttpURLConnection
         try {
-          const node = typeof value === "string" ? parseShareLink(value) : value;
-          if (!validNode(node)) throw new Error("Invalid node");
-          if(sourceFilter(node, entry)) if (sourceFilter(node, entry)) all.push(prefixNode(node, entry.prefix));
-        } catch (_) { invalid++; }
-      }
-    };
-    if (/^https?:\/\//.test(item)) {
-      const countTraffic=!trafficSources.has(item);trafficSources.add(item);
-      const inspected=await fillSourceTraffic(stored,url.origin,env,upstreamUA,await inspectSource(stored,url.origin,env,upstreamUA));
-      await saveSourceLog(env,stored,inspected.log);
-      if(countTraffic && inspected.traffic)trafficRecords.push(inspected.traffic);
-      all.push(...inspected.nodes);
-      invalid+=inspected.log.skipped;
-      if(!inspected.nodes.length)failedSources++;
-    } else {
-      // 新保存的JSON节点与原来的分享链接可以同时存在。
-      try {
-        const node = JSON.parse(item);
-        if (validNode(node)) { append([node]); continue; }
-      } catch (_) {}
-      append([item]);
+            connection.connectTimeout = 15000
+            connection.readTimeout = 20000
+            connection.instanceFollowRedirects = false
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json;charset=utf-8")
+            connection.outputStream.use { it.write(JSONObject().put("username", user).put("password", pass).toString().toByteArray(Charsets.UTF_8)) }
+            val code = connection.responseCode
+            if (code != 200) throw Exception("登录失败：HTTP $code")
+            val result = JSONObject(connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+            check(result.optBoolean("ok")) { "用户名或密码错误" }
+            val header = connection.getHeaderField("Set-Cookie") ?: error("登录响应缺少Cookie")
+            val pair = header.split(';').firstOrNull { it.trim().startsWith("token=") } ?: error("登录响应缺少token")
+            return pair.trim().removePrefix("token=").also { check(it.isNotBlank()) { "登录Cookie为空" } }
+        } finally { connection.disconnect() }
     }
-  }
-  // Mobile sources are snapshots only: never fetch their upstream URLs here.
-  const mobileSources=localOnly?await readMobileSources(env):[];
-  for(const source of mobileSources){
-    trafficSources.add('mobile:'+source.id);
-    try{
-      const snapshot=await latestMobileSnapshot(env,source.id);
-      if(!snapshot||!Array.isArray(snapshot.nodes)||!snapshot.nodes.length){failedSources++;mobileTrafficReport.push({label:source.prefix||'手机来源',included:false,reason:'尚无节点快照'});continue;}
-      for(const node of snapshot.nodes){if(validNode(node))if(sourceFilter(node,source))if(sourceFilter(node,source))all.push(prefixNode(node,source.prefix));else invalid++;}
-      invalid+=snapshot.skipped||0;
-      if(completeTraffic(snapshot.traffic))trafficRecords.push(snapshot.traffic);
-      mobileTrafficReport.push({label:source.prefix||"手机来源",included:completeTraffic(snapshot.traffic),reason:completeTraffic(snapshot.traffic)?"已计入":"快照缺少完整流量，需上传响应头或填写总量/剩余",traffic:snapshot.traffic||null,trafficUpdatedAt:snapshot.trafficUpdatedAt||snapshot.uploadedAt,carriedForward:!!snapshot.trafficCarriedForward});
-    }catch(_){failedSources++;}
-  }
-  const result = convertNodes(all);
-  invalid += result.skipped;
-  if (!result.proxies.length) return plain("没有可输出的节点。请检查导入内容或远程订阅。失败来源：" + failedSources + "；未识别条目：" + invalid, 502);
-  const summary=trafficSummary(trafficRecords,trafficSources.size);
-  const includedMobile=mobileTrafficReport.filter(r=>r.included).length;
-  const report={checkedAt:Date.now(),total:summary.total,remaining:summary.remaining,known:summary.known,count:summary.count,mobileKnown:includedMobile,mobileCount:mobileSources.length,mobile:mobileTrafficReport};
-  try{await env.SUB_DB.put("traffic:aggregate-report:v1",JSON.stringify(report));}catch(_){}
-  const notices=trafficNoticeNodes(summary,result.proxies);
-  const trafficHeader=summary.complete?{"subscription-userinfo":"upload=0; download="+Math.round(summary.used)+"; total="+Math.round(summary.total)}:{};
-  return new Response("# Mobile traffic included: "+includedMobile+"/"+mobileSources.length+" sources\n"+buildMihomo(result.proxies, invalid, failedSources,notices), {
-    headers: {
-      "content-type": "text/yaml;charset=utf-8",
-      "Cache-Control": "no-store",
-      "Profile-Update-Interval": "24",
-      ...trafficHeader,
-      "Profile-Title": "Mihomo Aggregated Subscription"
+
+    private fun cfCacheKey(value: String): String {
+        val identity = activeBase.trimEnd('/') + 0.toChar() + prefs.getString("username", "") + 0.toChar() + value
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
+        return "cf-traffic-v2:" + digest.joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
     }
-  });
-}
 
-// 补齐原脚本缺少的分享链接转换器。
-// 通用URI参数可转换；各服务商私有格式不保证兼容，无法解析的会计入 skipped。
-function decodePart(value) { try { return decodeURIComponent(value); } catch (_) { return value; } }
-function truthy(value) { return /^(1|true|yes)$/i.test(String(value || "")); }
-function firstParam(query, names) {
-  for (const name of names) { const value = query.get(name); if (value !== null && value !== "") return value; }
-  return "";
-}
-function applyTransport(node, query) {
-  const security = query.get("security");
-  if (security === "tls" || security === "reality" || truthy(query.get("tls"))) node.tls = true;
-  const sni = firstParam(query, ["sni", "servername", "peer"]);
-  if (sni) node[node.type === "trojan" || node.type === "anytls" || node.type === "hysteria2" ? "sni" : "servername"] = sni;
-  const fingerprint = firstParam(query, ["fp", "client-fingerprint"]);
-  if (fingerprint) node["client-fingerprint"] = fingerprint;
-  const insecure = firstParam(query, ["allowInsecure", "insecure", "skip-cert-verify"]);
-  if (insecure !== "") node["skip-cert-verify"] = truthy(insecure);
-  const alpn = query.get("alpn");
-  if (alpn) node.alpn = alpn.split(",").map(value => value.trim()).filter(Boolean);
-  const publicKey = firstParam(query, ["pbk", "public-key"]);
-  if (security === "reality" || publicKey) {
-    if (!publicKey) throw new Error("Missing Reality public key");
-    node.tls = true;
-    node["reality-opts"] = { "public-key": publicKey };
-    const shortId = firstParam(query, ["sid", "short-id"]);
-    if (shortId) node["reality-opts"]["short-id"] = shortId;
-    if (!node["client-fingerprint"]) node["client-fingerprint"] = "chrome";
-  }
-  const network = firstParam(query, ["type", "network"]);
-  if (network && network !== "tcp") node.network = network;
-  if (network === "ws") {
-    node["ws-opts"] = { path: query.get("path") || "/" };
-    if (query.get("host")) node["ws-opts"].headers = { Host: query.get("host") };
-  } else if (network === "grpc") {
-    node["grpc-opts"] = { "grpc-service-name": firstParam(query, ["serviceName", "service-name", "path"]) };
-  } else if (network === "http" || network === "h2") {
-    const options = { path: network === "http" ? [query.get("path") || "/"] : query.get("path") || "/" };
-    const host = query.get("host");
-    if (host) {
-      if (network === "h2") options.host = host.split(",");
-      else options.headers = { Host: host.split(",") };
+    private fun completeFlow(data: JSONObject?): Boolean {
+        if (data == null || data.isNull("total") || data.isNull("used")) return false
+        val total = data.optDouble("total", Double.NaN)
+        val used = data.optDouble("used", Double.NaN)
+        return total.isFinite() && total > 0 && used.isFinite() && used >= 0
     }
-    node[network === "h2" ? "h2-opts" : "http-opts"] = options;
-  }
-  const flow = query.get("flow");
-  if (flow && node.type === "vless") node.flow = flow;
-}
-function parseShareLink(link) {
-  if (link.startsWith("tuic://")) return parseTuic(link);
-  if (link.startsWith("vmess://")) return parseVmess(link);
-  if (link.startsWith("ss://")) return parseSS(link);
-  const uri = new URL(link);
-  const protocol = uri.protocol.slice(0, -1);
-  const type = protocol === "hy2" ? "hysteria2" : protocol;
-  if (!["vless", "trojan", "hysteria2", "anytls", "mieru"].includes(type)) throw new Error("Unknown protocol");
-  const node = {
-    name: decodePart(uri.hash.slice(1)) || type + "-" + uri.hostname,
-    type,
-    server: uri.hostname.replace(/^\[|\]$/g, ""),
-    port: Number(uri.port || (type === "mieru" ? 0 : 443))
-  };
-  const user = decodePart(uri.username);
-  const password = decodePart(uri.password);
-  if (type === "vless") {
-    if (!user) throw new Error("Missing UUID");
-    node.uuid = user;
-    node.udp = true;
-  } else if (type === "mieru") {
-    // 标准形式：mieru://用户名:密码@服务器:端口?transport=TCP#名称
-    // 私有编码形式（例如 mieru://base64数据）不在本转换器支持范围内。
-    if (!user || !password) throw new Error("Unsupported mieru URI");
-    node.username = user;
-    node.password = password;
-    node.transport = (uri.searchParams.get("transport") || "TCP").toUpperCase();
-    if (!["TCP", "UDP"].includes(node.transport)) throw new Error("Unsupported mieru transport");
-    return node;
-  } else {
-    node.password = password ? user + ":" + password : user;
-    if (!node.password) throw new Error("Missing password");
-    if (type === "trojan") node.udp = true;
-  }
-  applyTransport(node, uri.searchParams);
-  if (type === "trojan" || type === "anytls") {
-    // 这些协议自身使用TLS，不输出多余的通用tls/network字段给AnyTLS。
-    if (type === "anytls") delete node.tls;
-  }
-  if (type === "hysteria2") {
-    delete node.tls;
-    const query = uri.searchParams;
-    const obfs = query.get("obfs");
-    if (obfs && obfs !== "none") node.obfs = obfs;
-    const obfsPassword = firstParam(query, ["obfs-password", "obfsParam"]);
-    if (obfsPassword) node["obfs-password"] = obfsPassword;
-    const ports = firstParam(query, ["mport", "ports"]);
-    if (ports) node.ports = ports;
-    for (const key of ["up", "down"]) if (query.get(key)) node[key] = query.get(key);
-  }
-  return node;
-}
-// TUIC v5 URI: tuic://uuid:password@server:port?参数#名称
-function parseTuic(link) {
-  const uri = new URL(link);
-  const q = uri.searchParams;
-  const uuid = decodePart(uri.username);
-  const password = decodePart(uri.password);
-  if (!uuid || !password || !uri.hostname || !uri.port) throw new Error("Invalid TUIC v5 URI");
-  const node = {
-    name: decodePart(uri.hash.slice(1)) || "tuic-" + uri.hostname,
-    type: "tuic",
-    server: uri.hostname.replace(/^\[|\]$/g, ""),
-    port: Number(uri.port),
-    uuid, password, udp: true
-  };
-  const sni = firstParam(q, ["sni", "servername", "peer"]);
-  if (sni) node.sni = sni;
-  const alpn = q.get("alpn");
-  if (alpn) node.alpn = alpn.split(",").map(value => value.trim()).filter(Boolean);
-  const insecure = firstParam(q, ["allow_insecure", "allowInsecure", "insecure", "skip-cert-verify", "skip_cert_verify"]);
-  if (insecure !== "") {
-    if (!/^(?:0|1|true|false|yes|no)$/i.test(insecure)) throw new Error("Invalid TUIC insecure flag");
-    node["skip-cert-verify"] = truthy(insecure);
-  }
-  const congestion = firstParam(q, ["congestion_control", "congestion-controller", "congestion_controller", "congestion-control"]);
-  if (congestion) {
-    if (!["bbr", "cubic", "new_reno"].includes(congestion)) throw new Error("Invalid TUIC congestion controller");
-    node["congestion-controller"] = congestion;
-  }
-  const relay = firstParam(q, ["udp_relay_mode", "udp-relay-mode"]);
-  if (relay) {
-    if (!["native", "quic"].includes(relay)) throw new Error("Invalid TUIC UDP relay mode");
-    node["udp-relay-mode"] = relay;
-  }
-  for (const [field, aliases] of [
-    ["disable-sni", ["disable_sni", "disable-sni"]],
-    ["reduce-rtt", ["reduce_rtt", "reduce-rtt"]],
-    ["fast-open", ["fast_open", "fast-open"]]
-  ]) {
-    const value = firstParam(q, aliases);
-    if (value !== "") {
-      if (!/^(?:0|1|true|false|yes|no)$/i.test(value)) throw new Error("Invalid TUIC flag");
-      node[field] = truthy(value);
+
+    // CF cache stays visible until the user explicitly refreshes the card.
+    private fun readCfCache(value: String): JSONObject? {
+        return try {
+            val raw = prefs.getString(cfCacheKey(value), null) ?: return null
+            JSONObject(raw)
+        } catch (_: Exception) { null }
     }
-  }
-  return node;
-}
-
-function parseVmess(link) {
-  const encoded = link.slice(8).split("#")[0];
-  const data = JSON.parse(safeBase64Decode(encoded));
-  if (!data.id || !data.add) throw new Error("Invalid VMess");
-  const node = {
-    name: data.ps || "vmess-" + data.add,
-    type: "vmess", server: data.add, port: Number(data.port),
-    uuid: data.id, alterId: Number(data.aid || 0), cipher: data.scy || "auto", udp: true
-  };
-  const query = new URLSearchParams();
-  if (data.tls === "tls" || data.tls === true || data.tls === "1" || data.tls === 1 || data.tls === "true") query.set("security", "tls");
-  if (data.sni || data.servername || (data.host && query.get("security"))) query.set("sni", data.sni || data.servername || data.host);
-  if (data.fp || data["client-fingerprint"]) query.set("fp", data.fp || data["client-fingerprint"]);
-  if (data.alpn) query.set("alpn", Array.isArray(data.alpn) ? data.alpn.join(",") : data.alpn);
-  if (data.net) query.set("type", data.net);
-  if (data.path) query.set("path", data.path);
-  if (data.host) query.set("host", data.host);
-  if (data.net === "grpc") query.set("serviceName", data.path || "");
-  // Preserve explicitly supplied certificate policy; false/0 must not be lost.
-  // Precedence: canonical Mihomo field, then common share-link aliases.
-  for (const key of ["skip-cert-verify", "skipCertVerify", "skip_cert_verify", "allowInsecure", "allow_insecure", "insecure"]) {
-    if (!Object.prototype.hasOwnProperty.call(data, key) || data[key] === null || data[key] === "") continue;
-    const value = data[key];
-    if (typeof value !== "boolean" && value !== 0 && value !== 1 && !/^(?:true|false|0|1|yes|no)$/i.test(String(value))) throw new Error("Invalid VMess certificate flag");
-    query.set("allowInsecure", String(value));
-    break;
-  }
-  applyTransport(node, query);
-  return node;
-}
-function parseSS(link) {
-  let content = link.slice(5);
-  const hashAt = content.indexOf("#");
-  const name = hashAt >= 0 ? decodePart(content.slice(hashAt + 1)) : "";
-  if (hashAt >= 0) content = content.slice(0, hashAt);
-  const queryAt = content.indexOf("?");
-  const query = new URLSearchParams(queryAt >= 0 ? content.slice(queryAt + 1) : "");
-  if (queryAt >= 0) content = content.slice(0, queryAt);
-  if (!content.includes("@")) content = safeBase64Decode(decodePart(content));
-  const at = content.lastIndexOf("@");
-  if (at < 1) throw new Error("Invalid Shadowsocks");
-  let auth = decodePart(content.slice(0, at));
-  if (!auth.includes(":")) auth = safeBase64Decode(auth);
-  const colon = auth.indexOf(":");
-  if (colon < 1) throw new Error("Missing cipher");
-  const endpoint = new URL("http://" + content.slice(at + 1).replace(/\/$/, ""));
-  const node = {
-    name: name || "ss-" + endpoint.hostname,
-    type: "ss", server: endpoint.hostname.replace(/^\[|\]$/g, ""), port: Number(endpoint.port || 80),
-    cipher: auth.slice(0, colon), password: auth.slice(colon + 1), udp: true
-  };
-  const plugin = query.get("plugin");
-  if (plugin) {
-    const parts = plugin.split(";");
-    const pluginName = parts.shift();
-    const options = {};
-    for (const part of parts) {
-      const index = part.indexOf("=");
-      if (index >= 0) options[part.slice(0, index)] = part.slice(index + 1);
-      else if (part) options[part] = true;
+    private fun clearCfCache() {
+        prefs.all.keys.filter { it.startsWith("cf-traffic-v2:") }.forEach { prefs.edit().remove(it).apply() }
     }
-    if (pluginName === "obfs-local" || pluginName === "simple-obfs") {
-      node.plugin = "obfs";
-      node["plugin-opts"] = { mode: options.obfs || "http" };
-      if (options["obfs-host"]) node["plugin-opts"].host = options["obfs-host"];
-    } else if (pluginName === "v2ray-plugin") {
-      node.plugin = pluginName;
-      node["plugin-opts"] = options;
-    } else throw new Error("Unsupported SS plugin");
-  }
-  return node;
-}
-function convertNodes(items) {
-  const proxies = [], seen = new Set();
-  const names = new Set(["tkorr", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"]);
-  let skipped = 0;
-  for (const item of items) {
-    try {
-      const node = typeof item === "string" ? parseShareLink(item) : { ...item };
-      if (!validNode(node)) throw new Error("Invalid node");
-      node.port = Number(node.port);
-      // 仅完全相同（含名称）的节点去重，不擅自删除公告或合并别名。
-      const identity = stableStringify(node);
-      if (seen.has(identity)) continue;
-      seen.add(identity);
-      const base = String(node.name || node.type + "-" + node.server).trim() || "未命名节点";
-      let name = base, suffix = 2;
-      while (names.has(name)) name = base + " (" + suffix++ + ")";
-      names.add(name);
-      node.name = name;
-      proxies.push(node);
-    } catch (_) { skipped++; }
-  }
-  return { proxies, skipped };
-}
-function buildMihomo(proxies, skipped = 0, failed = 0, notices=[]) {
-  return [
-    "# Skipped unsupported or malformed nodes: " + skipped,
-    "# Failed remote sources: " + failed,
-    "mixed-port: 7890", "allow-lan: false", "mode: rule", 'log-level: "warning"', "ipv6: false",
-    "proxies:", ...[...notices,...proxies].map(node => "  - " + JSON.stringify(node)),
-    "proxy-groups:", "  - " + JSON.stringify({ name: "tkorr", type: "select", proxies: [...proxies.map(node => node.name), ...notices.map(node=>node.name), "REJECT"] }),
-    "rules:", '  - "MATCH,tkorr"', ""
-  ].join("\n");
-}
-function toMihomo(items) {
-  const result = convertNodes(items);
-  return buildMihomo(result.proxies, result.skipped);
-}
-
-function loginHtml() {
-  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mihomo Sub 登录</title><style>
-body{margin:0;background:#0f1115;color:#fff;font-family:sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh}.box{width:min(340px,82vw);background:#1b1f27;padding:24px;border-radius:18px}input{width:100%;box-sizing:border-box;padding:14px;margin-top:12px;border:0;border-radius:12px;background:#2a2f3a;color:#fff}button{width:100%;padding:14px;margin-top:18px;border:0;border-radius:12px;background:#00a74c;color:#fff;cursor:pointer}#msg{color:#ffb4a9;min-height:20px}
-</style></head><body><form class="box" id="form"><h2>Mihomo Sub</h2><input id="u" autocomplete="username" placeholder="用户名" required><input id="p" type="password" autocomplete="current-password" placeholder="密码" required><button>登录</button><p id="msg">登录页面已加载。如果点击登录没有反应且此文字不变，说明页面 JavaScript 未执行。请在外部浏览器打开并允许 JavaScript。</p></form><script>
-document.getElementById('msg').textContent='登录检查版 v2 已加载';
-document.getElementById('form').onsubmit=async function(e){
-  e.preventDefault();
-  const msg=document.getElementById('msg');
-  const button=this.querySelector('button');
-  button.disabled=true;
-  msg.textContent='正在验证用户名和密码…';
-  const controller=new AbortController();
-  const timer=setTimeout(function(){controller.abort();},20000);
-  try{
-    if(location.protocol!=='https:')throw new Error('请使用 HTTPS 地址登录；安全 Cookie 无法用于普通 HTTP。');
-    const res=await fetch('/login',{method:'POST',credentials:'same-origin',cache:'no-store',signal:controller.signal,headers:{'content-type':'application/json'},body:JSON.stringify({username:document.getElementById('u').value,password:document.getElementById('p').value})});
-    let data;try{data=await res.json();}catch(_){throw new Error('登录接口没有返回 JSON（HTTP '+res.status+'）。请检查 Cloudflare Access、WAF 或 Worker 路由。');}
-    if(!res.ok||!data.ok)throw new Error(data.message||'登录失败，HTTP '+res.status);
-    msg.textContent='密码正确，正在检查登录 Cookie…';
-    const check=await fetch('/api/session',{credentials:'same-origin',cache:'no-store',signal:controller.signal});
-    let session;try{session=await check.json();}catch(_){throw new Error('登录检查接口返回异常，请确认完整部署了 v2 脚本。');}
-    if(!check.ok||!session.ok)throw new Error('密码正确，但登录 Cookie 未通过验证。请在外部浏览器直接打开 HTTPS 域名，清除此站点 Cookie 后重试，并检查浏览器是否禁用了 Cookie。');
-    msg.textContent='登录成功，正在进入管理页面…';
-    location.replace('/?login=success');
-  }catch(error){msg.textContent=error.name==='AbortError'?'请求超过20秒，请检查网络或 Cloudflare 访问限制。':error.message;}
-  finally{clearTimeout(timer);button.disabled=false;}
-};
-</script></body></html>`;
-}
-function html(origin) {
-  const sub = JSON.stringify(origin + SUB_PATH).replace(/</g, "\\u003c");
-  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mihomo 聚合订阅</title><style>
-body{margin:0;padding:20px;background:#0f1115;color:#fff;font-family:sans-serif;max-width:1000px;margin-inline:auto}textarea{width:100%;height:230px;padding:14px;box-sizing:border-box;background:#1b1f27;border:1px solid #343a46;border-radius:12px;color:#fff;font-family:monospace}button{padding:10.8px 16.2px;border:0;border-radius:12px;background:#00a74c;color:#fff;cursor:pointer;margin-top:12px;margin-right:10px}button:disabled{opacity:.5;cursor:wait}.card{background:#1b1f27;padding:14px;border-radius:14px;margin-top:14px}.name{font-weight:bold;cursor:pointer;word-break:break-all}.node{display:none;white-space:pre-wrap;word-break:break-all;margin-top:12px;background:#111;padding:12px;border-radius:10px}.sub{background:#111;padding:12px;border-radius:12px;margin:20px 0;word-break:break-all}.hint{color:#b4bdca;line-height:1.7}.tls-box{flex-direction:row!important;flex-wrap:wrap!important;align-items:center!important;gap:6px!important}.tls-box label{flex:0 0 100%!important;width:100%!important}.tls-box select{flex:1 1 auto!important;min-width:0!important;width:auto!important;box-sizing:border-box!important;margin:4px 0!important}.tls-box button{flex:0 0 auto!important;width:auto!important;box-sizing:border-box!important;margin:4px 0!important}@media(max-width:600px){.tls-box{flex-direction:row!important;align-items:center!important;flex-wrap:wrap!important}.tls-box label{flex:0 0 100%!important}.tls-box select{flex:1 1 0!important;width:auto!important}.tls-box button{flex:0 0 auto!important;width:auto!important}}#status{white-space:pre-wrap;line-height:1.7;color:#9be7b3}
-</style></head><body><nav><strong>CF直接拉取</strong> · <a href="/mobile" style="color:#70dcc7">手机拉取与上传</a></nav><h2>Mihomo 聚合订阅</h2><div class="card"><label for="globalUA">全局候选 UA（节点与流量共用，每行一个）</label><textarea id="globalUA" maxlength="13000" style="height:96px;min-height:80px;resize:vertical;margin-top:10px"></textarea><button id="saveGlobalUA">保存全局 UA</button><p id="globalUAMessage" role="status" class="hint"></p></div><div class="sub">订阅地址：<span id="subText">********</span><br><button id="copy">复制订阅</button><button id="show">显示 / 隐藏订阅地址</button></div><p class="hint">支持原有节点链接和远程订阅地址。也可直接粘贴整段 Mihomo 配置：支持常见流式和多行 YAML，保留嵌套参数。节点内的锚点、标签及块字符串暂不支持。</p><label for="prefix">本次添加的名称前缀（可选）：</label><input id="prefix" maxlength="100" placeholder="例如 teto → teto：香港🇭🇰" style="display:block;box-sizing:border-box;width:100%;padding:12px;margin:10px 0;background:#1b1f27;color:#fff;border:1px solid #343a46;border-radius:10px"><textarea id="links" style="height:115px;min-height:115px;resize:vertical" placeholder="粘贴节点链接、订阅地址或整段配置"></textarea><br><button id="add">添加 / 批量识别</button><button id="refresh">刷新列表</button><p id="status" role="status"></p><div class="card"><label><input type="checkbox" id="selectAll"> 全选 / 取消全选</label><span id="selectedCount" style="margin-left:12px">已选 0 个</span><br><input id="batchPrefix" maxlength="100" placeholder="所选条目的新前缀，留空清除" style="padding:12px;margin-top:12px;background:#111;color:#fff;border:1px solid #343a46;border-radius:10px"><button id="setPrefix">批量设置前缀</button><button id="deleteSelected" style="background:#b33939">批量删除所选</button><p class="hint">节点和远程订阅地址均作为条目管理；删除订阅地址会移除该来源，不会删除上游服务中的节点。</p></div><div id="list"></div><script>
-const SUB_URL=${sub};
-const statusEl=document.getElementById('status');
-async function loadGlobalUA(){try{const data=await api('/api/settings');document.getElementById('globalUA').value=data.uaList.join(String.fromCharCode(10));}catch(error){document.getElementById('globalUAMessage').textContent=error.message;}}
-document.getElementById('saveGlobalUA').onclick=async function(){this.disabled=true;try{const data=await api('/api/settings',{uaList:document.getElementById('globalUA').value});document.getElementById('globalUA').value=data.uaList.join(String.fromCharCode(10));document.getElementById('globalUAMessage').textContent=data.message;}catch(error){document.getElementById('globalUAMessage').textContent=error.message;}finally{this.disabled=false;}};
-loadGlobalUA();
-async function api(path,body){const res=await fetch(path,body===undefined?{}:{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});if(res.status===401){location.href='/login';throw new Error('请重新登录');}const data=await res.json();if(!res.ok)throw new Error(data.message||'请求失败');return data;}
-document.getElementById('copy').onclick=async function(){try{await navigator.clipboard.writeText(SUB_URL);statusEl.textContent='订阅地址已复制';}catch(_){statusEl.textContent='自动复制失败，请显示订阅地址后手动复制';}};
-document.getElementById('show').onclick=function(){const el=document.getElementById('subText');el.textContent=el.textContent==='********'?SUB_URL:'********';};
-function entryInfo(value){try{const data=JSON.parse(value);if(data&&data.kind==='mihomo-prefixed-entry-v1'&&typeof data.value==='string')return data;}catch(_){}return {value:value,prefix:''};}
-function nodeName(stored){const entry=entryInfo(stored);return (entry.prefix?entry.prefix+'：':'')+baseNodeName(entry.value);}
-function baseNodeName(value){try{const node=JSON.parse(value);if(node&&node.type&&node.server)return node.name||node.type+' - '+node.server;}catch(_){}const name=value.split('#')[1];if(name){try{return decodeURIComponent(name);}catch(_){return name;}}return value.startsWith('http')?'远程订阅：'+new URL(value).hostname:value.split('://')[0];}
-function formatBytes(value){if(value===0)return '0 B';const units=['B','KiB','MiB','GiB','TiB','PiB'];const index=Math.max(0,Math.min(Math.floor(Math.log(value)/Math.log(1024)),units.length-1));return (value/Math.pow(1024,index)).toFixed(2)+' '+units[index];}
-let currentItems=[];
-const selectedItems=new Set();
-function updateSelection(){
-  const total=currentItems.length;
-  const count=selectedItems.size;
-  document.getElementById('selectedCount').textContent='已选 '+count+' / '+total+' 个';
-  const all=document.getElementById('selectAll');
-  all.checked=total>0&&count===total;
-  all.indeterminate=count>0&&count<total;
-  document.getElementById('deleteSelected').disabled=count===0;
-}
-async function load(){
-  const data=await api('/api/list');
-  currentItems=data;
-  selectedItems.clear();
-  const box=document.getElementById('list');box.replaceChildren();
-  data.forEach(function(value,index){
-    const card=document.createElement('div');card.className='card';
-    const heading=document.createElement('div');heading.style.cssText='display:flex;align-items:flex-start;gap:8px';
-    const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.className='item-check';checkbox.dataset.index=String(index);checkbox.style.cssText='margin:3px 0 0;flex:0 0 auto';
-    checkbox.onchange=function(){if(this.checked)selectedItems.add(index);else selectedItems.delete(index);updateSelection();};
-    const title=document.createElement('div');title.className='name';title.textContent=(index+1)+'. '+nodeName(value);title.style.flex='1';
-    const detail=document.createElement('div');detail.className='node';detail.textContent=entryInfo(value).value;
-    title.onclick=function(){detail.style.display=detail.style.display==='block'?'none':'block';};
-    heading.append(checkbox,title);
-    const button=document.createElement('button');button.textContent='删除';
-    button.onclick=async function(){if(!confirm('确定删除此条目？'))return;try{await api('/api/delete',{index:index,value:value});await load();statusEl.textContent='已删除';}catch(error){statusEl.textContent=error.message;}};
-    const entry=entryInfo(value);
-    const editPrefix=document.createElement('button');editPrefix.textContent='设置前缀';
-    editPrefix.onclick=async function(){const prefix=prompt('输入名称前缀（例如 teto）；留空清除',entryInfo(value).prefix);if(prefix===null)return;try{const result=await api('/api/prefix',{items:[{index:index,value:value}],prefix:prefix});await load();statusEl.textContent=result.message;}catch(error){statusEl.textContent=error.message;}};
-    card.append(heading,detail);
-    const isRemote=entry.value.startsWith('http://')||entry.value.startsWith('https://');
-    if(isRemote){
-      // 远程订阅只显示可编辑输入框，避免原始地址文本与输入框重复显示。
-      detail.textContent='';
-      const editInput=document.createElement('input');editInput.type='url';editInput.value=entry.value;editInput.style.cssText='display:none;box-sizing:border-box;width:100%;padding:9px;background:#111;color:#fff;border:1px solid #343a46;border-radius:8px;margin-top:8px';
-      const editSave=document.createElement('button');editSave.textContent='保存订阅';editSave.style.display='none';editSave.style.padding='9px 12px';
-      const editActions=document.createElement('div');editActions.style.cssText='display:none;flex-wrap:wrap;gap:4px;margin-top:6px';
-      detail.append(editInput);
-      editActions.append(editSave,editPrefix,button);
-      detail.append(editActions);
-      title.onclick=function(){
-        const open=detail.style.display!=='block';
-        detail.style.display=open?'block':'none';
-        editInput.style.display=open?'block':'none';
-        editActions.style.display=open?'flex':'none';
-        editSave.style.display=open?'inline-block':'none';
-      };
-      editSave.onclick=async function(){this.disabled=true;try{const result=await api('/api/update-source',{index:index,value:value,url:editInput.value});await load();statusEl.textContent=result.message;}catch(error){statusEl.textContent=error.message;}finally{this.disabled=false;}};
-      const trafficPanel=document.createElement('div');trafficPanel.style.cssText='margin-top:10px;padding:11px 10px;border-radius:12px;background:#f1eded;color:#756879;font-family:system-ui,sans-serif';
-      const trafficTop=document.createElement('div');trafficTop.style.cssText='display:flex;align-items:center;gap:8px';
-      const track=document.createElement('div');track.style.cssText='height:7px;flex:1;overflow:hidden;border-radius:999px;background:#d6ced1';
-      const fill=document.createElement('div');fill.style.cssText='height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,#57dfc6,#edb3df);transition:width .3s';track.appendChild(fill);
-      const badge=document.createElement('div');badge.style.cssText='min-width:42px;padding:4px 7px;border-radius:999px;background:#f3c6dc;color:#a20e52;text-align:center;font-weight:700;font-size:12px';badge.textContent='—';badge.title='已用流量占比';trafficTop.appendChild(track);
-      const bottom=document.createElement('div');bottom.style.cssText='display:flex;justify-content:space-between;gap:7px;flex-wrap:wrap;margin-top:11px;font-size:12px;line-height:1.4';
-      const usage=document.createElement('span');usage.textContent='尚未查询流量';const badgeInline=document.createElement('span');badgeInline.textContent='—';badgeInline.style.cssText='padding:2px 6px;border-radius:999px;background:#f3c6dc;color:#a20e52;font-size:11px;font-weight:700';badgeInline.title='已用流量占比';const usageRow=document.createElement('span');usageRow.style.cssText='display:flex;align-items:center;gap:6px';usageRow.append(usage,badgeInline);const expiry=document.createElement('span');expiry.textContent='到期时间：—';bottom.append(usageRow,expiry);trafficPanel.append(trafficTop,bottom);
-      const trafficMessage=document.createElement('div');trafficMessage.className='hint';trafficMessage.style.cssText='margin-top:8px;white-space:pre-wrap;font-size:12px;line-height:1.6';
-      function renderTraffic(d){
-        if(!d.provided){trafficMessage.textContent=d.message||'暂无缓存流量，请点击查询';return;}
-        if(d.total===null||d.used===null||d.total<=0){trafficMessage.textContent='上游流量数据不完整';return;}
-        const pct=Math.max(0,Math.min(100,d.used/d.total*100));fill.style.width=pct.toFixed(1)+'%';badge.textContent=pct.toFixed(1)+'%';badgeInline.textContent=pct.toFixed(1)+'%';
-        usage.textContent=formatBytes(d.used)+' / '+formatBytes(d.total);expiry.textContent='到期时间：'+(d.expire?new Date(d.expire*1000).toLocaleString():'上游未提供明确时间');
-        trafficMessage.textContent='剩余 '+formatBytes(d.remaining)+' · 查询时间 '+new Date(d.checkedAt).toLocaleString();
-      }
-      trafficPanel.style.cursor='pointer';
-      trafficPanel.title='点击查询或刷新流量';
-      let querying=false;
-      async function queryTraffic(){if(querying)return;querying=true;trafficMessage.textContent='正在依次尝试候选 UA…';try{renderTraffic(await api('/api/traffic',{index:index,value:value}));}catch(error){trafficMessage.textContent=error.message;}finally{querying=false;}}
-      trafficPanel.onclick=queryTraffic;
-      api('/api/traffic',{index:index,value:value,cached:true}).then(d=>{if(d.cached)renderTraffic(d);}).catch(()=>{});
-      card.append(trafficPanel,trafficMessage);
-      const tlsBox=document.createElement('div');
-      const tlsLabel=document.createElement('span');tlsLabel.textContent='此来源 VMess TLS证书：';
-      const tlsSelect=document.createElement('select');tlsSelect.style.cssText='box-sizing:border-box;width:100%;max-width:100%;padding:10px;margin:8px 0;background:#222;color:white;border-radius:8px';
-      for(const pair of [['inherit','保留上游设置（默认）'],['skip','跳过校验（降低安全性）'],['verify','强制校验证书']]){const option=document.createElement('option');option.value=pair[0];option.textContent=pair[1];tlsSelect.appendChild(option);}
-      tlsSelect.value=entry.vmessTLS||'inherit';
-      const tlsSave=document.createElement('button');tlsSave.textContent='保存证书';
-      tlsSave.onclick=async function(){if(tlsSelect.value==='skip'&&!confirm('仅此来源的TLS VMess节点将跳过证书验证，会降低安全性。确认与服务商原配置一致？'))return;this.disabled=true;try{const data=await api('/api/source-vmess-tls',{index:index,value:value,mode:tlsSelect.value});await load();statusEl.textContent=data.message;}catch(error){statusEl.textContent=error.message;}finally{this.disabled=false;}};
-      tlsBox.className='tls-box';tlsBox.append(tlsLabel,tlsSelect,tlsSave);tlsBox.style.cssText='display:flex;flex-direction:row;align-items:center;flex-wrap:wrap;width:100%;box-sizing:border-box;gap:8px;margin-top:10px';tlsLabel.style.flex='0 0 100%';tlsSave.style.marginTop='0';card.appendChild(tlsBox);
-      const logPanel=document.createElement('pre');logPanel.className='node';logPanel.style.whiteSpace='pre-wrap';
-      async function showSourceLog(refresh){
-        logPanel.style.display='block';logPanel.textContent=refresh?'正在拉取并检测…':'正在读取最近一次日志…';
-        try{
-          const data=await api('/api/source-log',{index:index,value:value,refresh:refresh});
-          const log=data.log;
-          if(!log){logPanel.textContent='暂无日志。部署后更新一次聚合订阅，或点击“立即检测”。';return;}
-          const lines=[
-            '时间：'+new Date(log.time).toLocaleString(),
-            '结果：'+(log.error?'失败 / 无有效节点':log.skipped?'成功，但有条目被跳过':'成功'),
-            '耗时：'+log.ms+' ms',
-            'HTTP：'+(log.http===null?'未取得响应':log.http),
-            '格式：'+log.format,
-            '重定向：'+(log.redirected?'是':'否'),
-            '使用UA：'+log.ua,
-            '提取：'+log.extracted+'；转换成功：'+log.converted+'；跳过：'+log.skipped,
-            '成功协议：'+JSON.stringify(log.protocols)
-          ];
-          if(log.vmessTLS)lines.push('VMess证书设置：'+log.vmessTLS);
-          if(log.uaSelection)lines.push('UA选择：'+log.uaSelection+'；最终采用：'+log.selectedUA);
-          for(const a of log.uaAttempts||[])lines.push('UA候选 '+a.ua+'：提取 '+a.extracted+'；转换成功 '+a.converted+'；跳过 '+a.skipped+(a.error?'；'+a.error:''));
-          if(log.trafficCheck)lines.push('流量查询：'+JSON.stringify(log.trafficCheck));
-          if(log.detectedProtocols)lines.push('检测到的链接协议：'+JSON.stringify(log.detectedProtocols));
-          if(log.error)lines.push('失败原因：'+log.error);
-          for(const warning of log.warnings||[])lines.push('提示：'+warning);
-          logPanel.textContent=lines.join('\\n');
-        }catch(error){logPanel.textContent=error.message;}
-      }
-      const viewLog=document.createElement('button');viewLog.textContent='查看日志';
-      viewLog.onclick=async function(){this.disabled=true;try{await showSourceLog(false);}finally{this.disabled=false;}};
-      const testSource=document.createElement('button');testSource.textContent='立即检测';
-      testSource.onclick=async function(){this.disabled=true;try{await showSourceLog(true);}finally{this.disabled=false;}};
-      card.append(viewLog,testSource,logPanel);
-
-
-    } else {
-      const actions=document.createElement('div');actions.style.cssText='display:flex;flex-wrap:wrap;gap:4px;margin-top:6px';
-      actions.append(editPrefix,button);card.appendChild(actions);
+    private fun clearLogin() {
+        prefs.edit().clear().apply()
+        activeBase = ""; activeToken = ""
     }
-    box.appendChild(card);
-  });
-  updateSelection();
-}
-document.getElementById('selectAll').onchange=function(){
-  selectedItems.clear();
-  if(this.checked)currentItems.forEach(function(_,index){selectedItems.add(index);});
-  document.querySelectorAll('.item-check').forEach(function(box){box.checked=selectedItems.has(Number(box.dataset.index));});
-  updateSelection();
-};
-document.getElementById('setPrefix').onclick=async function(){
-  if(!selectedItems.size){statusEl.textContent='请先勾选条目';return;}
-  const prefix=document.getElementById('batchPrefix').value;
-  if(!confirm('确定为选中的 '+selectedItems.size+' 个条目'+(prefix?'设置前缀？':'清除前缀？')))return;
-  this.disabled=true;
-  try{const items=Array.from(selectedItems).map(function(index){return {index:index,value:currentItems[index]};});const result=await api('/api/prefix',{items:items,prefix:prefix});await load();statusEl.textContent=result.message;}catch(error){statusEl.textContent=error.message;}finally{this.disabled=false;}
-};
-document.getElementById('deleteSelected').onclick=async function(){
-  if(!selectedItems.size)return;
-  if(!confirm('确定批量删除选中的 '+selectedItems.size+' 个条目？此操作不可撤销。'))return;
-  this.disabled=true;
-  try{
-    const items=Array.from(selectedItems).map(function(index){return {index:index,value:currentItems[index]};});
-    const data=await api('/api/delete-batch',{items:items});
-    await load();statusEl.textContent=data.message;
-  }catch(error){statusEl.textContent=error.message;}
-  finally{updateSelection();}
-};
-document.getElementById('add').onclick=async function(){const button=this;button.disabled=true;try{const data=await api('/api/add',{link:document.getElementById('links').value,prefix:document.getElementById('prefix').value});statusEl.textContent=data.message||'处理完成';if(data.ok){document.getElementById('links').value='';await load();}}catch(error){statusEl.textContent=error.message;}finally{button.disabled=false;}};
-document.getElementById('refresh').onclick=function(){load().catch(error=>statusEl.textContent=error.message);};
-load().catch(error=>statusEl.textContent=error.message);
-</script></body></html>`;
-}
 
-const MOBILE_LIST_KEY = 'mobile:sources:v1';
-const MOBILE_SNAPSHOT_PREFIX = 'mobile:snapshot:';
-async function readMobileSources(env) {
-  const data=JSON.parse(await env.SUB_DB.get(MOBILE_LIST_KEY)||'[]');
-  if(!Array.isArray(data))throw new Error('Invalid mobile list');
-  return data;
-}
-function mobileID(value){return typeof value==='string'&&/^[a-f0-9-]{36}$/.test(value);}
-function mobileSourceInput(body){
-  const address=String(body.url||'').trim();
-  const target=new URL(address);
-  if(!['https:','http:'].includes(target.protocol)||target.username||target.password||address.length>8192)throw new Error('Invalid source');
-  return {url:address,prefix:normalizePrefix(body.prefix),filterMatch:String(body.filterMatch||""),filterExclude:String(body.filterExclude||"")};
-}
-function parseMobileSnapshot(raw){
-  const parsed=parsePastedNodes(raw);
-  let items=parsed.nodes;
-  let invalid=parsed.invalid||0;
-  if(parsed.error)throw new Error(parsed.error);
-  if(!parsed.recognized){
-    const decoded=safeBase64Decode(String(raw).trim());
-    const config=parsePastedNodes(decoded);
-    if(config.error)throw new Error(config.error);
-    if(config.recognized){items=config.nodes;invalid+=config.invalid||0;}
-    else items=extractLinks(raw);
-  }
-  const converted=convertNodes(items);
-  invalid+=converted.skipped;
-  if(!converted.proxies.length)throw new Error('未解析到有效节点，上次成功快照未修改');
-  return {nodes:converted.proxies,skipped:invalid};
-}
-async function latestMobileSnapshot(env,id){const text=await env.SUB_DB.get(MOBILE_SNAPSHOT_PREFIX+id);return text?JSON.parse(text):null;}
-async function mobileAPI(request,env,url){
-  const path=url.pathname;
-  const sources=await readMobileSources(env);
-  if(path==='/api/mobile/summary'&&request.method==='GET'){const report=await env.SUB_DB.get('traffic:aggregate-report:v1');return json({ok:true,report:report?JSON.parse(report):null});}
-  if(path==='/api/mobile/list'&&request.method==='GET'){
-    const list=[];
-    for(const source of sources){
-      const snapshot=await latestMobileSnapshot(env,source.id);
-      list.push({...source,uploadedAt:snapshot?snapshot.uploadedAt:null,nodeCount:snapshot?snapshot.nodes.length:0,skipped:snapshot?snapshot.skipped:0,traffic:snapshot?snapshot.traffic:null,trafficUpdatedAt:snapshot?snapshot.trafficUpdatedAt||snapshot.uploadedAt:null,trafficCarriedForward:snapshot?!!snapshot.trafficCarriedForward:false,trafficOrigin:snapshot?snapshot.trafficOrigin||"旧快照":"未上传",trafficIncluded:!!snapshot&&completeTraffic(snapshot.traffic)});
+    private fun flowTime(data: JSONObject): Long = data.optLong("checkedAt", 0L).takeIf { it > 0 } ?: System.currentTimeMillis()
+    private fun chineseTime(time: Long): String = if (time > 0) java.text.SimpleDateFormat("yyyy年MM月dd日 ahh:mm:ss", java.util.Locale.CHINA).format(java.util.Date(time)) else "尚未查询"
+
+    private fun request(base: String, path: String, method: String, body: String? = null, token: String = ""): String {
+        val connection = URL(base.trimEnd('/') + path).openConnection() as HttpURLConnection
+        connection.connectTimeout = 15000
+        connection.readTimeout = 30000
+        connection.instanceFollowRedirects = false
+        connection.requestMethod = method
+        connection.setRequestProperty("Accept", "application/json")
+        if (token.isNotEmpty()) {
+            require(normalizedBase(base) == normalizedBase(prefs.getString("base", "").orEmpty())) { "地址已改变，请重新登录" }
+            connection.setRequestProperty("Cookie", "token=$token")
+        }
+        if (body != null) {
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json;charset=utf-8")
+            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        }
+        val code = connection.responseCode
+        val stream = if (code >= 400) connection.errorStream else connection.inputStream
+        val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
+        connection.disconnect()
+        if (code !in 200..299) throw Exception("HTTP $code")
+        return text
     }
-    return json({ok:true,sources:list});
-  }
-  if(request.method!=='POST')return json({ok:false,message:'Method Not Allowed'},405);
-  const body=await request.json();
-  if(path==='/api/mobile/update'){
-    const source=sources.find(s=>s.id===body.id);if(!source)return json({ok:false,message:'来源不存在'},404);
-    let updated;try{updated=mobileSourceInput(body);}catch(_){return json({ok:false,message:'地址或前缀无效'},400);}
-    if(updated.url!==source.url){
-      const duplicate=sources.some(s=>s.id!==source.id&&s.url===updated.url&&s.prefix===updated.prefix);
-      if(duplicate)return json({ok:false,message:'相同地址和前缀的来源已存在'},409);
-      source.url=updated.url;
-      // URL 变化时移除旧快照，避免新地址短暂显示旧节点；旧数据按 TTL 清理。
-      await env.SUB_DB.delete(MOBILE_SNAPSHOT_PREFIX + source.id);
+
+    private fun api(path: String, body: JSONObject? = null): JSONObject {
+        val result = JSONObject(request(activeBase, path, if (body == null) "GET" else "POST", body?.toString(), activeToken))
+        if (result.has("ok") && !result.optBoolean("ok")) throw Exception(result.optString("message", "操作失败"))
+        return result
     }
-    source.prefix=updated.prefix;source.filterMatch=updated.filterMatch;source.filterExclude=updated.filterExclude;await env.SUB_DB.put(MOBILE_LIST_KEY,JSON.stringify(sources));return json({ok:true,message:'订阅设置已保存'});
-  }
-  if(path==='/api/mobile/add'){
-    let data;try{data=mobileSourceInput(body);}catch(_){return json({ok:false,message:'请输入有效HTTP/HTTPS订阅地址与前缀'},400);}
-    if(data.url.startsWith(url.origin+SUB_PATH))return json({ok:false,message:'不能把聚合订阅本身添加为手机来源'},400);
-    if(sources.length>=100)return json({ok:false,message:'最多100个手机来源'},400);
-    if(sources.some(s=>s.url===data.url&&s.prefix===data.prefix))return json({ok:false,message:'此来源已存在'},409);
-    const source={id:crypto.randomUUID(),...data,createdAt:Date.now()};
-    sources.push(source);await env.SUB_DB.put(MOBILE_LIST_KEY,JSON.stringify(sources));
-    return json({ok:true,source,message:'已保存手机来源，尚未上传节点'});
-  }
-  if(!mobileID(body.id))return json({ok:false,message:'来源ID无效'},400);
-  const source=sources.find(s=>s.id===body.id);
-  if(!source)return json({ok:false,message:'来源不存在，请刷新'},404);
-  if(path==='/api/mobile/delete'){
-    await env.SUB_DB.put(MOBILE_LIST_KEY,JSON.stringify(sources.filter(s=>s.id!==body.id)));
-    // Unreferenced snapshot expires naturally; old cached list readers remain safe.
-    return json({ok:true,message:'手机来源已移除，不再参与聚合'});
-  }
 
-  if(path==='/api/mobile/upload'){
-    if(body.sourceURL!==source.url)return json({ok:false,message:'来源已变化，请刷新后重试'},409);
-    const text=String(body.content||'');
-    if(!text.trim()||text.length>2000000)return json({ok:false,message:'订阅内容为空或超过200万字符'},400);
-    let result;try{result=parseMobileSnapshot(text);}catch(error){return json({ok:false,message:error.message||'解析失败，上次成功快照未修改'},400);}
-    const header=String(body.userinfo||'').slice(0,4096);
-    const received=header?parseSubscriptionTraffic(header):null;
-    const previous=await latestMobileSnapshot(env,source.id);
-    const fresh=completeTraffic(received);
-    const traffic=fresh?received:previous&&completeTraffic(previous.traffic)?previous.traffic:received;
-    const trafficUpdatedAt=fresh?Date.now():previous&&(previous.trafficUpdatedAt||previous.uploadedAt)||null;
-    const trafficCarriedForward=!fresh&&completeTraffic(traffic);
-    const snapshot={version:2,uploadedAt:Date.now(),method:body.method==='browser'?'手机浏览器拉取':'手动导入',nodes:result.nodes,skipped:result.skipped,traffic,trafficUpdatedAt,trafficCarriedForward,trafficOrigin:fresh?"上游响应头":previous&&previous.trafficOrigin||"未提供"};
-    await env.SUB_DB.put(MOBILE_SNAPSHOT_PREFIX+source.id,JSON.stringify(snapshot),{expirationTtl:31536000});
+    private fun readMobileSources(): List<Source> {
+        val response = JSONObject(request(activeBase, "/api/mobile/list", "GET", token = activeToken))
+        val array = response.optJSONArray("sources") ?: throw Exception(response.optString("message", "没有返回手机来源"))
+        return sourceArray(array, false)
+    }
 
-    return json({ok:true,nodeCount:result.nodes.length,skipped:result.skipped,uploadedAt:snapshot.uploadedAt,traffic:snapshot.traffic,trafficUpdatedAt,trafficCarriedForward,message:'已上传 '+result.nodes.length+' 个节点，跳过 '+result.skipped+' 个；已替换该来源快照'});
-  }
-  return json({ok:false,message:'404'},404);
+    private fun readCfSources(): List<Source> {
+        val array = JSONArray(request(activeBase, "/api/list", "GET", token = activeToken))
+        return buildList {
+            for (i in 0 until array.length()) {
+                val stored = array.optString(i)
+                val wrapped = try { JSONObject(stored) } catch (_: Exception) { JSONObject().put("value", stored) }
+                val value = wrapped.optString("value", stored)
+                val cached = readCfCache(value)
+                add(Source("cf-$i", value, wrapped.optString("prefix", ""), 0, 0, cached?.optJSONObject("traffic"), stored, true, cached?.optLong("time") ?: 0L))
+            }
+        }
+    }
+
+    private fun sourceArray(array: JSONArray, cf: Boolean): List<Source> = buildList {
+        for (i in 0 until array.length()) {
+            val item = array.getJSONObject(i)
+            add(Source(item.optString("id"), item.optString("url"), item.optString("prefix"), item.optInt("nodeCount"), item.optLong("uploadedAt"), item.optJSONObject("traffic"), if (cf) item.toString() else "", cf, 0L, item.optString("filterMatch"), item.optString("filterExclude")))
+        }
+    }
+
+    private fun addMobile(url: String, prefix: String) { api("/api/mobile/add", JSONObject().put("url", url).put("prefix", prefix)) }
+    private fun addCf(url: String, prefix: String) { api("/api/add", JSONObject().put("link", url).put("prefix", prefix)) }
+    private val updateLogs = mutableStateListOf<String>()
+    private fun recordUpdate(source: Source, summary: String) {
+        val name = source.prefix.ifBlank { runCatching { URI(source.url).host }.getOrNull() ?: "订阅" }
+        val entry = chineseTime(System.currentTimeMillis()) + " · " + name + "\n" + summary
+        runOnUiThread {
+            updateLogs.add(0, entry)
+            if (updateLogs.size > 60) updateLogs.removeAt(updateLogs.lastIndex)
+        }
+    }
+
+    private fun usableHeader(header: String): Boolean {
+        val fields = header.split(';').associate { part ->
+            part.substringBefore('=').trim().lowercase() to part.substringAfter('=', "").trim().toLongOrNull()
+        }
+        return (fields["total"] ?: 0L) > 0L && (fields["upload"] ?: -1L) >= 0L && (fields["download"] ?: -1L) >= 0L
+    }
+
+    private fun uploadMobileBest(source: Source, candidates: List<String>): String {
+        val uas = candidates.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(12).ifEmpty { listOf("mihomo") }
+        val lines = mutableListOf<String>()
+        var bestCount = 0
+        var bestContent = ""
+        var bestUa = ""
+        var bestHeader = ""
+        var alternateHeader = ""
+        var alternateUa = ""
+        for (ua in uas) {
+            var connection: HttpURLConnection? = null
+            try {
+                val c = URL(source.url).openConnection() as HttpURLConnection
+                connection = c
+                c.connectTimeout = 15000
+                c.readTimeout = 30000
+                c.setRequestProperty("User-Agent", ua)
+                c.setRequestProperty("Accept", "text/plain, text/yaml, application/json, */*")
+                val code = c.responseCode
+                if (code != 200) {
+                    lines.add("$ua：HTTP $code")
+                    continue
+                }
+                val header = c.getHeaderField("subscription-userinfo").orEmpty()
+                if (alternateHeader.isEmpty() && usableHeader(header)) {
+                    alternateHeader = header
+                    alternateUa = ua
+                }
+                val body = c.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    val buf = CharArray(8192)
+                    val result = StringBuilder()
+                    while (true) {
+                        val count = reader.read(buf)
+                        if (count < 0) break
+                        require(result.length + count <= 2_000_000)
+                        result.append(buf, 0, count)
+                    }
+                    result.toString()
+                }
+                val parsed = SubscriptionReader.parse(body)
+                val count = parsed.nodes.size
+                val stats = parsed.nodes.groupingBy { it.optString("type") }.eachCount()
+                    .filterKeys { it.matches(Regex("[a-zA-Z0-9_-]{1,24}")) }.entries.take(16)
+                    .joinToString("、") { it.key + " " + it.value }
+                lines.add("$ua：${parsed.format}，有效 $count，跳过 ${parsed.skipped}。$stats")
+                if (count > bestCount) {
+                    val array = JSONArray()
+                    parsed.nodes.forEach { array.put(it) }
+                    val payload = requireNotNull(JSONObject().put("proxies", array).toString())
+                    if (payload.length > 2_000_000) {
+                        lines.add("转换后超过上传限制，跳过此候选")
+                        continue
+                    }
+                    bestContent = payload
+                    bestCount = count
+                    bestHeader = header
+                    bestUa = ua
+                }
+            } catch (e: Exception) {
+                lines.add("$ua：请求或解析失败（${e.javaClass.simpleName}）")
+            } finally { connection?.disconnect() }
+        }
+        if (bestCount == 0) {
+            recordUpdate(source, lines.joinToString("\n") + "\n没有可上传节点，未覆盖旧快照")
+            error("无有效节点")
+        }
+        val useBest = usableHeader(bestHeader)
+        val info = if (useBest) bestHeader else alternateHeader.ifEmpty { bestHeader }
+        val trafficUa = if (useBest) bestUa else alternateUa.ifBlank { "无完整响应头" }
+        lines.add("节点 UA：$bestUa；流量 UA：$trafficUa")
+        val result = try {
+            api("/api/mobile/upload", JSONObject().put("id", source.id).put("sourceURL", source.url)
+                .put("content", bestContent).put("userinfo", info).put("method", "android"))
+        } catch (e: Exception) {
+            recordUpdate(source, lines.joinToString("\n") + "\n上传未确认，请刷新列表核对")
+            throw e
+        }
+        val summary = "上传成功：${result.optInt("nodeCount", bestCount)} 个节点 · $bestUa"
+        recordUpdate(source, lines.joinToString("\n") + "\n" + summary)
+        return summary
+    }
+
+    private fun updateMobile(source: Source, url: String, prefix: String, match: String, exclude: String) {
+        val next = url.trim()
+        val target = URI(next)
+        require(target.scheme?.lowercase() in listOf("http", "https") && !target.host.isNullOrBlank() && target.rawUserInfo == null) { "订阅地址无效" }
+        api("/api/mobile/update", JSONObject().put("id", source.id).put("url", next).put("prefix", prefix.trim()).put("filterMatch", match).put("filterExclude", exclude))
+        recordUpdate(source, if (next == source.url) "手机订阅前缀已保存" else "手机订阅地址已更新，旧快照已清除")
+    }
+
+    private fun deleteMobile(source: Source) {
+        api("/api/mobile/delete", JSONObject().put("id", source.id))
+    }
+
+    private fun currentCfIndex(source: Source): Int { val array=JSONArray(request(activeBase,"/api/list","GET",token=activeToken)); for(i in 0 until array.length()) if(array.optString(i)==source.stored)return i; throw Exception("CF订阅列表已变化，请先刷新") }
+    private fun updateCf(source: Source, url: String, prefix: String, match: String, exclude: String) {
+        val next = url.trim()
+        val target = URI(next)
+        require(target.scheme?.lowercase() in listOf("http", "https") && !target.host.isNullOrBlank() && target.rawUserInfo == null) { "订阅地址无效" }
+        val requestBody = JSONObject()
+            .put("index", currentCfIndex(source))
+            .put("value", source.stored)
+            .put("url", next)
+            .put("prefix", prefix.trim())
+            .put("filterMatch", match).put("filterExclude", exclude)
+        // Never fall back to delete-and-add, even against an older Worker.
+        val reply = api("/api/update-source", requestBody)
+        check(reply.has("stored") && reply.has("prefix")) {
+            "Worker尚未升级完整编辑接口，请先部署新版Worker，刷新列表核对，不会删除原订阅"
+        }
+        if (next != source.url) {
+            // The new URL must not inherit previously displayed data from either address.
+            prefs.edit().remove(cfCacheKey(source.url)).remove(cfCacheKey(next)).apply()
+        }
+        recordUpdate(source, "CF订阅已原位保存，附加设置保留")
+    }
+    private fun deleteCf(source: Source) { val index=currentCfIndex(source); api("/api/delete",JSONObject().put("index",index).put("value",source.stored)) }
+    private fun queryCfTraffic(source: Source): JSONObject {
+        val result = api("/api/traffic", JSONObject().put("index", currentCfIndex(source)).put("value", source.stored))
+        if (!completeFlow(result)) {
+            recordUpdate(source, "CF 流量信息不完整，保留上次缓存")
+            error("上游未提供完整流量")
+        }
+        recordUpdate(source, "CF 流量查询成功 · " + result.optString("selectedUA", ""))
+        val time = flowTime(result)
+        result.put("checkedAt", time)
+        prefs.edit().putString(cfCacheKey(source.url), JSONObject().put("traffic", result).put("time", time).toString()).apply()
+        return result
+    }
+
+    @Composable
+    private fun AddSubscriptionDialog(
+        initialType: String,
+        saving: Boolean,
+        error: String?,
+        onClose: () -> Unit,
+        onSave: (String, String, String) -> Unit
+    ) {
+        var type by remember { mutableStateOf(initialType) }
+        var url by remember { mutableStateOf("") }
+        var prefix by remember { mutableStateOf("") }
+        var inputError by remember { mutableStateOf<String?>(null) }
+
+        AlertDialog(
+            onDismissRequest = { if (!saving) onClose() },
+            title = { Text("添加订阅") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("订阅类型")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = type == "手机订阅",
+                            onClick = { type = "手机订阅"; inputError = null },
+                            enabled = !saving,
+                            label = { Text("手机订阅") },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = type == "CF订阅",
+                            onClick = { type = "CF订阅"; inputError = null },
+                            enabled = !saving,
+                            label = { Text("CF订阅") },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    OutlinedTextField(
+                        value = url,
+                        onValueChange = { url = it; inputError = null },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !saving,
+                        label = { Text("订阅地址") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = prefix,
+                        onValueChange = { prefix = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !saving,
+                        label = { Text("前缀（可选）") },
+                        singleLine = true
+                    )
+                    Text(
+                        text = if (type == "手机订阅") "由手机拉取，上传到CF保存快照" else "由CF直接请求上游订阅",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    val displayedError = inputError ?: error
+                    if (!displayedError.isNullOrBlank()) {
+                        Text(displayedError, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !saving,
+                    onClick = {
+                        val cleanUrl = url.trim()
+                        if (cleanUrl.isEmpty()) {
+                            inputError = "请填写订阅地址"
+                        } else {
+                            try {
+                                val parsed = URI(cleanUrl)
+                                require(parsed.scheme?.lowercase() in listOf("http", "https"))
+                                require(!parsed.host.isNullOrBlank())
+                                require(parsed.rawUserInfo == null)
+                                onSave(type, cleanUrl, prefix.trim())
+                            } catch (_: Exception) {
+                                inputError = "请输入有效的HTTP或HTTPS订阅链接"
+                            }
+                        }
+                    }
+                ) { Text(if (saving) "保存中…" else "保存") }
+            },
+            dismissButton = {
+                TextButton(enabled = !saving, onClick = onClose) { Text("取消") }
+            }
+        )
+    }
+
+    @Composable
+    private fun SubscriptionUploaderApp() {
+        var base by remember { mutableStateOf(prefs.getString("base", "") ?: "") }
+        var username by remember { mutableStateOf(prefs.getString("username", "") ?: "") }
+        val savedCredentials = remember { readCredentials() }
+        var password by remember { mutableStateOf(savedCredentials?.optString("password", "") ?: "") }
+        var passwordVisible by remember { mutableStateOf(false) }
+        var token by remember { mutableStateOf(savedCredentials?.optString("token", "") ?: prefs.getString("token", "") ?: "") }
+        var mode by remember { mutableStateOf("手机订阅") }
+        var sources by remember { mutableStateOf(emptyList<Source>()) }
+        var mobileCache by remember { mutableStateOf(emptyList<Source>()) }
+        var cfCache by remember { mutableStateOf(emptyList<Source>()) }
+        var uaList by remember { mutableStateOf(prefs.getString("uas", "mihomo\nclash-verge/v2.3.5\nclash.meta\nclash") ?: "mihomo") }
+        var message by remember { mutableStateOf("请输入 CF Worker 地址并登录") }
+        var logOpen by remember { mutableStateOf(false) }
+        var searchOpen by remember { mutableStateOf(false) }
+        var searchText by remember { mutableStateOf("") }
+        var loading by remember { mutableStateOf(false) }
+        var addOpen by remember { mutableStateOf(false) }
+        var addSaving by remember { mutableStateOf(false) }
+        var addError by remember { mutableStateOf<String?>(null) }
+        var configVisible by remember { mutableStateOf(token.isBlank()) }
+        var autoRestored by remember { mutableStateOf(false) }
+
+        fun reload(refreshTraffic: Boolean = false) {
+            if (loading || addSaving) return
+            if (base.isBlank() || token.isBlank()) { message = "请先登录"; return }
+            val requestedMode = mode
+            val server = base
+            val cookie = token
+            activeBase = server; activeToken = cookie; loading = true
+            executor.execute {
+                try {
+                    if (requestedMode == "手机订阅") {
+                        val current = readMobileSources()
+                        if (!refreshTraffic) {
+                            runOnUiThread { mobileCache = current; sources = current; loading = false; message = "手机列表已更新" }
+                            return@execute
+                        }
+                        var ok = 0
+                        var failed = 0
+                        for (source in current) {
+                            try { uploadMobileBest(source, uaList.lines()); ok++ } catch (_: Exception) { failed++ }
+                        }
+                        val latest = readMobileSources()
+                        runOnUiThread { sources = latest; mobileCache = latest; message = "手机订阅刷新完成：成功 $ok，失败 $failed"; loading = false }
+                        return@execute
+                    }
+                    val data = readCfSources()
+                    runOnUiThread { if (mode == requestedMode) { sources = data; cfCache = data } }
+                    var successes = 0
+                    var failures = 0
+                    val results = if (refreshTraffic && requestedMode == "CF订阅") {
+                        data.map { source ->
+                            if (!source.url.startsWith("https://") && !source.url.startsWith("http://")) source else {
+                                try {
+                                    val traffic = queryCfTraffic(source)
+                                    successes++
+                                    val updated = source.copy(traffic = traffic, queryTime = flowTime(traffic))
+                                    runOnUiThread { if (mode == requestedMode) sources = sources.map { if (it.stored == source.stored) updated else it } }
+                                    updated
+                                } catch (_: Exception) { failures++; source }
+                            }
+                        }
+                    } else data
+                    runOnUiThread {
+                        if (mode == requestedMode) {
+                            cfCache = results
+                            sources = results
+                            message = if (refreshTraffic && requestedMode == "CF订阅") "CF流量更新：成功 $successes，失败 $failures；失败保留原缓存" else "已切换到$requestedMode"
+                        }
+                        loading = false
+                    }
+                } catch (_: Exception) { runOnUiThread { message = "读取失败，保留现有卡片与缓存"; loading = false } }
+            }
+        }
+
+        LaunchedEffect(Unit) {
+            if (!autoRestored && base.isNotBlank() && token.isNotBlank()) {
+                autoRestored = true
+                activeBase = base
+                activeToken = token
+                loading = true
+                executor.execute {
+                    try {
+                        val mobileData = readMobileSources()
+                        val cfData = readCfSources()
+                        runOnUiThread { mobileCache = mobileData; cfCache = cfData; sources = mobileData; message = "已自动恢复登录，已缓存手机和CF列表"; loading = false }
+                    } catch (e: Exception) {
+                        if (e.message?.contains("HTTP 401") == true && password.isNotBlank()) {
+                            try {
+                                val server = normalizedBase(base)
+                                val cookie = openSession(server, username, password)
+                                writeCredentials(server, username, password, cookie)
+                                activeBase = server; activeToken = cookie
+                                val mobileData = readMobileSources()
+                                val cfData = readCfSources()
+                                runOnUiThread { base = server; token = cookie; mobileCache = mobileData; cfCache = cfData; sources = mobileData; message = "已自动续期登录，已缓存手机和CF列表"; loading = false }
+                            } catch (_: Exception) {
+                                runOnUiThread { configVisible = true; message = "自动续期失败，请检查登录信息"; loading = false }
+                            }
+                        } else {
+                            runOnUiThread { message = "暂时无法读取来源，未清除保存的登录状态"; loading = false }
+                        }
+                    }
+                }
+            }
+        }
+        MaterialTheme(colorScheme = darkColors()) {
+            if (logOpen) {
+                AlertDialog(
+                    onDismissRequest = { logOpen = false },
+                    title = { Text("更新日志") },
+                    text = {
+                        LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (updateLogs.isEmpty()) item { Text("本次启动后暂无更新记录") }
+                            items(updateLogs) { line -> Text(line, style = MaterialTheme.typography.bodySmall) }
+                        }
+                    },
+                    confirmButton = { TextButton(onClick = { logOpen = false }) { Text("关闭") } }
+                )
+            }
+            if (addOpen) {
+                AddSubscriptionDialog(
+                    initialType = mode,
+                    saving = addSaving,
+                    error = addError,
+                    onClose = { if (!addSaving) { addOpen = false; addError = null } },
+                    onSave = { type, url, prefix ->
+                        if (!addSaving) {
+                            if (base.isBlank() || token.isBlank()) {
+                                addError = "请先登录"
+                            } else {
+                                val targetType = type
+                                val savedBase = base
+                                val savedToken = token
+                                addSaving = true
+                                addError = null
+                                loading = true
+                                executor.execute {
+                                    try {
+                                        activeBase = savedBase
+                                        activeToken = savedToken
+                                        if (targetType == "手机订阅") addMobile(url, prefix) else addCf(url, prefix)
+                                        // The write succeeded: close the form even if subsequent list refresh fails.
+                                        var refreshed: List<Source>? = null
+                                        try {
+                                            refreshed = if (targetType == "CF订阅") readCfSources() else readMobileSources()
+                                        } catch (_: Exception) { }
+                                        val resultList = refreshed
+                                        runOnUiThread {
+                                            mode = targetType
+                                            if (resultList != null) {
+                                                if (targetType == "CF订阅") cfCache = resultList else mobileCache = resultList
+                                            }
+                                            sources = if (targetType == "CF订阅") cfCache else mobileCache
+                                            addOpen = false
+                                            addSaving = false
+                                            loading = false
+                                            message = if (resultList != null) "已添加$targetType，已切换到$targetType" else "已添加$targetType，请点击刷新读取列表（KV同步可能有延迟），不要重复添加"
+                                        }
+                                    } catch (_: Exception) {
+                                        runOnUiThread {
+                                            addError = "添加失败，请检查登录状态、网络或重复来源；确认列表后再重试"
+                                            addSaving = false
+                                            loading = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+            Scaffold(
+                contentWindowInsets = WindowInsets.safeDrawing,
+                topBar = {
+                    TopAppBar(
+                        title = { Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Outlined.CloudUpload, null)
+                            Text(" 订阅上传助手", fontWeight = FontWeight.Bold)
+                        } },
+                        actions = {
+                            IconButton(onClick = { logOpen = true }) { Icon(Icons.Outlined.Description, "更新日志") }
+                            IconButton(onClick = {
+                                searchOpen = !searchOpen
+                                if (!searchOpen) searchText = ""
+                            }) { Icon(Icons.Outlined.Search, "搜索前缀") }
+                        }
+                    )
+                },
+                bottomBar = {
+                    NavigationBar(containerColor = Color(0xFF172235)) {
+                        NavigationBarItem(
+                            selected = mode == "手机订阅",
+                            enabled = !loading && !addSaving,
+                            onClick = { mode = "手机订阅"; sources = mobileCache; message = "" },
+                            icon = { Icon(Icons.Outlined.CloudUpload, contentDescription = null) },
+                            label = { Text("手机订阅") }
+                        )
+                        NavigationBarItem(
+                            selected = mode == "CF订阅",
+                            enabled = !loading && !addSaving,
+                            onClick = { mode = "CF订阅"; sources = cfCache; message = "" },
+                            icon = { Icon(Icons.Outlined.Description, contentDescription = null) },
+                            label = { Text("CF订阅") }
+                        )
+                    }
+                },
+                floatingActionButtonPosition = FabPosition.End,
+                floatingActionButton = {
+                    FloatingActionButton(
+                        onClick = { if (!loading && !addSaving) reload(refreshTraffic = true) },
+                        containerColor = if (loading || addSaving) Color(0xFF465267) else Color(0xFF35D4C2),
+                        contentColor = Color(0xFF0B1220)
+                    ) {
+                        if (loading || addSaving) {
+                            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp, color = Color(0xFFB4BDCA))
+                        } else {
+                            Icon(Icons.Outlined.Refresh, contentDescription = "刷新当前订阅列表")
+                        }
+                    }
+                }
+            ) { padding ->
+                LazyColumn(Modifier.fillMaxSize().background(Color(0xFF0B1220)).padding(padding), contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 96.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    item {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { configVisible = !configVisible }, modifier = Modifier.fillMaxWidth()) { Text(if (configVisible) "收起登录配置" else "登录") }
+                        }
+                    }
+                    if (configVisible) item {
+                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("CF / 手机订阅管理", color = Color(0xFFB4BDCA))
+                                OutlinedTextField(base, { if (base != it) { password = ""; token = "" }; base = it }, Modifier.fillMaxWidth(), label = { Text("CF管理地址") }, singleLine = true)
+                                OutlinedTextField(username, { username = it }, Modifier.fillMaxWidth(), label = { Text("用户名") }, singleLine = true)
+                                OutlinedTextField(
+                                    value = password,
+                                    onValueChange = { password = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    label = { Text("密码") },
+                                    visualTransformation = if (passwordVisible) androidx.compose.ui.text.input.VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                                            Icon(if (passwordVisible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility, contentDescription = if (passwordVisible) "隐藏密码" else "显示密码")
+                                        }
+                                    },
+                                    singleLine = true
+                                )
+                                OutlinedTextField(uaList, { uaList = it; prefs.edit().putString("uas", it).apply() }, Modifier.fillMaxWidth(), label = { Text("候选UA，每行一个") }, minLines = 3)
+                                Button(onClick = {
+                                    if (base.isBlank() || username.isBlank() || password.isBlank()) { message = "请填写地址、用户名和密码"; return@Button }
+                                    loading = true
+                                    executor.execute {
+                                        try {
+                                            val server = normalizedBase(base)
+                                            val cookie = openSession(server, username, password)
+                                            writeCredentials(server, username, password, cookie)
+                                            activeBase = server
+                                            activeToken = cookie
+                                            runOnUiThread { base = server; token = cookie }
+                                            val data = readMobileSources()
+                                            val cfData = readCfSources()
+                                            runOnUiThread { sources = data; mobileCache = data; cfCache = cfData; mode = "手机订阅"; configVisible = false; message = "登录成功，已缓存手机 ${data.size} 个、CF ${cfData.size} 个订阅"; loading = false }
+                                        } catch (e: Exception) { runOnUiThread { message = "登录失败：${e.message}"; loading = false } }
+                                    }
+                                }, Modifier.fillMaxWidth()) { Text(if (loading) "处理中…" else "登录") }
+                            }
+                        }
+                    }
+                    item { SubscriptionSummaryCard(sources) }
+                    item { Text(message, color = Color(0xFF9BE7B3)) }
+                    if(searchOpen) item { OutlinedTextField(searchText,{searchText=it},Modifier.fillMaxWidth(),label={Text("按前缀筛选")},singleLine=true) }
+                    item { Button(enabled = !loading && !addSaving, onClick={addError=null;addOpen=true},modifier=Modifier.fillMaxWidth()){Text("添加订阅")} }
+                    items(sources.filter { searchText.isBlank() || it.prefix.contains(searchText, true) }, key = { it.id }) { source ->
+                        SourceCard(source, onUpload = {
+                            if (!loading && !addSaving) {
+                                activeBase = base; activeToken = token
+                                val candidates = uaList.lines()
+                                val requestedMode = mode
+                                loading = true
+                                executor.execute {
+                                    try {
+                                        if (source.isCf) {
+                                            val flow = queryCfTraffic(source)
+                                            runOnUiThread {
+                                                cfCache = cfCache.map { if (it.url == source.url) it.copy(traffic = flow, queryTime = flowTime(flow)) else it }
+                                                if (mode == requestedMode) sources = cfCache
+                                                message = "CF流量已更新并保存缓存"
+                                            }
+                                        } else {
+                                            val result = uploadMobileBest(source, candidates)
+                                            val data = readMobileSources()
+                                            runOnUiThread { mobileCache = data; if (mode == requestedMode) sources = data; message = result }
+                                        }
+                                    } catch (_: Exception) {
+                                        runOnUiThread { message = "更新失败，已保留上次数据；请检查网络及上游流量信息" }
+                                    } finally { runOnUiThread { loading = false } }
+                                }
+                            }
+                        }, onEdit = { url, prefix ->
+                            if (!loading && !addSaving) {
+                                activeBase = base; activeToken = token; loading = true
+                                executor.execute {
+                                    try {
+                                        if (source.isCf) updateCf(source, url, prefix, source.filterMatch, source.filterExclude) else updateMobile(source, url, prefix, source.filterMatch, source.filterExclude)
+                                        runOnUiThread { loading = false; reload() }
+                                    } catch (_: Exception) { runOnUiThread { loading = false; message = "保存失败，请刷新列表后核对" } }
+                                }
+                            }
+                        }, onFilter = { match, exclude ->
+                            if (!loading && !addSaving) { activeBase = base; activeToken = token; loading = true; executor.execute { try { if (source.isCf) updateCf(source, source.url, source.prefix, match, exclude) else updateMobile(source, source.url, source.prefix, match, exclude); runOnUiThread { loading = false; reload() } } catch (e: Exception) { runOnUiThread { loading = false; message = "筛选保存失败：${e.message}" } } } }
+                        }, onDelete = {
+                            if (!loading && !addSaving) {
+                                activeBase = base; activeToken = token; loading = true
+                                executor.execute {
+                                    try {
+                                        if (source.isCf) deleteCf(source) else deleteMobile(source)
+                                        runOnUiThread { loading = false; reload() }
+                                    } catch (_: Exception) { runOnUiThread { loading = false; message = "删除失败，请刷新列表后核对" } }
+                                }
+                            }
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun SourceCard(
+        source: Source,
+        onUpload: () -> Unit,
+        onEdit: (String, String) -> Unit,
+        onFilter: (String, String) -> Unit,
+        onDelete: () -> Unit
+    ) {
+        val total = source.traffic?.optDouble("total", 0.0) ?: 0.0
+        val used = source.traffic?.optDouble("used", 0.0) ?: 0.0
+        val hasTraffic = total.isFinite() && used.isFinite() && total > 0 && used >= 0
+        val progress = if (hasTraffic) (used / total).coerceIn(0.0, 1.0).toFloat() else 0f
+        val host = try { URI(source.url).host ?: "独立节点" } catch (_: Exception) { "独立节点" }
+        var editing by remember(source.id, source.url, source.prefix) { mutableStateOf(false) }
+        var confirming by remember(source.id) { mutableStateOf(false) }
+        val refresh = onUpload
+        if (confirming) {
+            AlertDialog(
+                onDismissRequest = { confirming = false },
+                title = { Text("删除订阅") },
+                text = { Text("从聚合移除此来源？") },
+                confirmButton = { TextButton(onClick = { confirming = false; onDelete() }) { Text("删除") } },
+                dismissButton = { TextButton(onClick = { confirming = false }) { Text("取消") } }
+            )
+        }
+        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = source.prefix.ifBlank { host },
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable(onClickLabel = if (editing) "收起编辑" else "编辑地址和前缀") {
+                            editing = !editing
+                        }
+                        .padding(vertical = 8.dp),
+                    fontWeight = FontWeight.Bold
+                )
+                if (editing) {
+                    var url by remember(source.url) { mutableStateOf(source.url) }
+                    var prefix by remember(source.prefix) { mutableStateOf(source.prefix) }
+                    OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(), label = { Text("订阅地址") }, singleLine = true)
+                    OutlinedTextField(prefix, { prefix = it }, Modifier.fillMaxWidth(), label = { Text("前缀") }, singleLine = true)
+                    Button(onClick = { onEdit(url.trim(), prefix.trim()); editing = false }, modifier = Modifier.fillMaxWidth()) { Text("保存订阅") }
+                    var filterMatch by remember(source.id, source.filterMatch) { mutableStateOf(source.filterMatch) }
+                    var filterExclude by remember(source.id, source.filterExclude) { mutableStateOf(source.filterExclude) }
+                    OutlinedTextField(filterMatch, { filterMatch = it }, Modifier.fillMaxWidth(), label = { Text("节点筛选 · 正则匹配") }, singleLine = true)
+                    OutlinedTextField(filterExclude, { filterExclude = it }, Modifier.fillMaxWidth(), label = { Text("节点筛选 · 正则排除") }, singleLine = true)
+                    Button(onClick = { onFilter(filterMatch, filterExclude) }, modifier = Modifier.fillMaxWidth()) { Text("保存节点筛选") }
+                    Button(onClick = { confirming = true }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7A304B))) { Text("删除订阅") }
+                }
+                Text(
+                    if (source.isCf) "查询时间：${if (source.queryTime > 0) chineseTime(source.queryTime) else "尚未查询"}"
+                    else "快照节点：${source.nodeCount} · 上传时间：${if (source.uploadedAt > 0) chineseTime(source.uploadedAt) else "尚未上传"}",
+                    color = Color(0xFFB4BDCA), style = MaterialTheme.typography.bodySmall
+                )
+                Column(
+                    modifier = Modifier.fillMaxWidth().clickable(onClick = refresh),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LinearProgressIndicator(
+                        progress = { progress }, modifier = Modifier.fillMaxWidth(),
+                        color = Color(0xFF35D4C2), trackColor = Color(0xFF465267)
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(if (hasTraffic) "${formatBytes(used)} / ${formatBytes(total)}" else "尚无完整流量信息")
+                        if (hasTraffic) Text(String.format(java.util.Locale.CHINA, "%.1f%%", progress * 100), color = Color(0xFFF2A9D1), fontWeight = FontWeight.Bold)
+                    }
+                    if (hasTraffic) Text("剩余：${formatBytes((total - used).coerceAtLeast(0.0))}", color = Color(0xFFB4BDCA))
+                    val expiry = source.traffic?.optLong("expire", 0L) ?: 0L
+                    Text("到期时间：${if (expiry > 0 && expiry <= Long.MAX_VALUE / 1000) chineseTime(expiry * 1000) else "上游未提供明确时间"}", style = MaterialTheme.typography.bodySmall)
+
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun SubscriptionSummaryCard(sources: List<Source>) {
+        val now = System.currentTimeMillis() / 1000L
+        val included = sources.filter { source ->
+            val expiry = source.traffic?.optLong("expire", 0L) ?: 0L
+            completeFlow(source.traffic) && (expiry <= 0L || expiry > now)
+        }
+        val total = included.sumOf { it.traffic!!.optDouble("total", 0.0) }
+        val used = included.sumOf { it.traffic!!.optDouble("used", 0.0) }
+        val valid = total.isFinite() && used.isFinite() && total > 0.0
+        val progress = if (valid) (used / total).coerceIn(0.0, 1.0).toFloat() else 0f
+        val nearest = sources.mapNotNull { source ->
+            val expiry = source.traffic?.optLong("expire", 0L) ?: 0L
+            if (expiry > now && expiry <= 8640000000000L) source to expiry else null
+        }.minByOrNull { it.second }
+        val expiredCount = sources.count {
+            val expiry = it.traffic?.optLong("expire", 0L) ?: 0L
+            expiry > 0L && expiry <= now
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
+                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("总流量", color = Color(0xFFB4BDCA))
+                        Text(if (valid) String.format(java.util.Locale.CHINA, "%.1f%%", used / total * 100.0) else "—")
+                    }
+                    Text(if (valid) "${formatBytes(used)} / ${formatBytes(total)}" else "暂无完整流量信息", style = MaterialTheme.typography.headlineSmall)
+                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth(), color = Color(0xFF35D4C2), trackColor = Color(0xFF465267))
+                    Text(if (valid) "剩余流量：${formatBytes((total - used).coerceAtLeast(0.0))}" else "点击订阅流量区域更新数据", color = Color(0xFFB4BDCA))
+                    Text("当前列表 · 已计入 ${included.size}/${sources.size} 个订阅 · 不含已到期及流量不完整项", style = MaterialTheme.typography.bodySmall, color = Color(0xFFB4BDCA))
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Card(modifier = Modifier.weight(1f), colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("订阅", color = Color(0xFFB4BDCA))
+                        Text("${sources.size}", style = MaterialTheme.typography.headlineMedium)
+                        Text("当前列表总数", style = MaterialTheme.typography.bodySmall, color = Color(0xFFB4BDCA))
+                    }
+                }
+                Card(modifier = Modifier.weight(1f), colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("最近到期", color = Color(0xFFB4BDCA))
+                        Text(nearest?.let { "${(it.second - now + 86399L) / 86400L} 天" } ?: "暂无", style = MaterialTheme.typography.headlineMedium)
+                        Text(nearest?.first?.let { source -> source.prefix.ifBlank { runCatching { URI(source.url).host }.getOrNull() ?: "订阅" } } ?: "无未来到期信息", style = MaterialTheme.typography.bodySmall, color = Color(0xFFB4BDCA))
+                        if (expiredCount > 0) Text("已到期 $expiredCount 个", style = MaterialTheme.typography.bodySmall, color = Color(0xFFF2A9D1))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun formatBytes(bytes:Double):String=if(bytes<1099511627776.0)"%.2f GB".format(bytes/1073741824.0)else"%.2f TB".format(bytes/1099511627776.0)
+    private fun darkColors()=darkColorScheme(primary=Color(0xFF35D4C2),secondary=Color(0xFF6C7CFF),background=Color(0xFF0B1220),surface=Color(0xFF172235))
 }
 
-function mobileHtml(){return "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>手机拉取与上传</title><style>body{margin:0;padding:18px;max-width:1000px;margin-inline:auto;background:#0f1115;color:#fff;font:14px system-ui,sans-serif;line-height:1.6}a{color:#70dcc7}input,textarea{box-sizing:border-box;width:100%;padding:10px;border:1px solid #343a46;border-radius:10px;background:#111;color:#fff;margin:6px 0}input[type=checkbox]{width:auto}button{padding:10px 14px;background:#00a74c;border:0;border-radius:10px;color:white;cursor:pointer;margin:6px 6px 6px 0}button:disabled{opacity:.5}.card{padding:14px;background:#1b1f27;border-radius:14px;margin:14px 0}.hint{color:#b4bdca}.address{word-break:break-all}.status,#status{white-space:pre-wrap;color:#9be7b3}summary{cursor:pointer}details{margin:10px 0}h3{margin:4px 0}.actions{display:flex;flex-wrap:wrap}.heading{display:flex;align-items:flex-start;gap:8px}.name{font-weight:bold;cursor:pointer;word-break:break-all;flex:1}.node{background:#111;border-radius:10px;padding:12px;margin-top:12px}.node[hidden]{display:none}.traffic{margin-top:10px;padding:11px 10px;border-radius:12px;background:#f1eded;color:#756879;cursor:pointer}.traffic[aria-busy=true]{opacity:.65}.track{height:7px;overflow:hidden;border-radius:999px;background:#d6ced1}.fill{height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,#57dfc6,#edb3df)}.traffic-bottom{display:flex;justify-content:space-between;gap:7px;flex-wrap:wrap;margin-top:11px;font-size:12px;line-height:1.4}.usage{display:flex;align-items:center;gap:6px}.percent{padding:2px 6px;border-radius:999px;background:#f3c6dc;color:#a20e52;font-size:11px;font-weight:700}.hint,.status{font-size:12px;line-height:1.6}.card{margin-top:14px}.actions{gap:4px}</style></head><body><nav><a href=\"/\">CF直接拉取</a> · <strong>手机拉取与上传</strong></nav><h2>手机拉取与上传</h2><form id=\"addForm\" class=\"card\"><label>订阅地址</label><input id=\"url\" type=\"url\" required placeholder=\"https://…\"><label>节点名称前缀（可选）</label><input id=\"prefix\" maxlength=\"100\" placeholder=\"例如 teto → teto：香港节点\"><button>添加订阅</button></form><button id=\"updateAll\">手机更新全部</button><button id=\"refresh\">刷新快照列表</button><p id=\"aggregateReport\" class=\"hint\" style=\"white-space:pre-wrap\"></p><span id=\"selected\">已选 0 个</span><button id=\"deleteSelected\">批量删除</button><p id=\"status\" role=\"status\"></p><div id=\"list\"></div><script>const statusEl=document.getElementById('status');\nlet busy=false;\nasync function api(path,body){const res=await fetch(path,body===undefined?{credentials:'same-origin',cache:'no-store'}:{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json'},body:JSON.stringify(body)});if(res.status===401){location.href='/login';throw new Error('请重新登录');}let d;try{d=await res.json();}catch(_){throw new Error('接口响应异常');}if(!res.ok||!d.ok)throw new Error(d.message||'请求失败');return d;}\nfunction element(tag,text,parent){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(parent)parent.appendChild(e);return e;}\nfunction button(text,parent,fn){const b=element('button',text,parent);b.type='button';b.onclick=fn;return b;}\nasync function upload(source,content,userinfo,method){return api('/api/mobile/upload',{id:source.id,sourceURL:source.url,content,userinfo,method});}\nasync function localFetch(source){\n  const target=new URL(source.url);\n  if(target.protocol!=='https:')throw new Error('手机HTTPS页面通常无法拉取HTTP订阅，请用浏览器下载后导入文件。');\n  const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),20000);\n  try{\n    // This request runs in the phone browser, never in the Worker. No proxy fallback.\n    const res=await fetch(source.url,{method:'GET',mode:'cors',credentials:'omit',cache:'no-store',referrerPolicy:'no-referrer',signal:controller.signal});\n    if(!res.ok)throw new Error('上游HTTP '+res.status);\n    const content=await res.text();\n    if(content.length>2000000)throw new Error('订阅超过200万字符');\n    const userinfo=res.headers.get('subscription-userinfo')||'';\n    const d=await upload(source,content,userinfo,'browser');\n    if(!userinfo)d.message+=d.trafficCarriedForward?'。未读到新流量头，沿用之前流量，请注意时间。':'。未读到流量头（可能未通过CORS暴露），流量暂不计入合计。';\n    return d;\n  }catch(error){if(error.name==='AbortError')throw new Error('手机拉取超时；上次CF快照保留。');if(error instanceof TypeError)throw new Error('浏览器无法读取上游：可能是CORS、网络、证书或浏览器拦截。不会改由CF拉取；请下载订阅文件后导入。');throw error;}finally{clearTimeout(timer);}\n}\nfunction sourceLabel(source){try{return (source.prefix?source.prefix+'：':'')+new URL(source.url).hostname;}catch(_){return '手机订阅';}}\nfunction bytes(n){if(n===null||n===undefined)return '—';if(!n)return '0 B';const units=['B','KiB','MiB','GiB','TiB'];const i=Math.max(0,Math.min(4,Math.floor(Math.log(n)/Math.log(1024))));return (n/1024**i).toFixed(2)+' '+units[i];}\nconst selected=new Set();\nfunction updateSelection(){document.getElementById('selected').textContent='已选 '+selected.size+' 个';}\nfunction sourceCard(source,parent){\n const card=element('section',undefined,parent);card.className='card';\n const heading=element('div',undefined,card);heading.className='heading';\n const check=element('input',undefined,heading);check.type='checkbox';check.style.cssText='width:auto;margin:3px 0 0;flex:0 0 auto';check.onchange=()=>{if(check.checked)selected.add(source.id);else selected.delete(source.id);updateSelection();};\n const title=element('div',sourceLabel(source),heading);title.className='name';title.tabIndex=0;title.setAttribute('role','button');title.setAttribute('aria-expanded','false');\n const detail=element('div',undefined,card);detail.className='node';detail.hidden=true;\n const address=element('input',undefined,detail);address.type='url';address.value=source.url;address.setAttribute('aria-label','订阅地址');\n const actions=element('div',undefined,detail);actions.className='actions';\n button('保存订阅',actions,async function(){this.disabled=true;try{const d=await api('/api/mobile/update',{id:source.id,url:address.value,prefix:source.prefix||''});statusEl.textContent=d.message;await load();}catch(e){msg.textContent=e.message;}finally{this.disabled=false;}});\n button('设置前缀',actions,async function(){const prefix=prompt('节点名称前缀，留空清除',source.prefix||'');if(prefix===null)return;try{const d=await api('/api/mobile/update',{id:source.id,url:source.url,prefix});statusEl.textContent=d.message;await load();}catch(e){msg.textContent=e.message;}});\n button('删除',actions,async function(){if(!confirm('从聚合中删除这个手机来源？'))return;try{await api('/api/mobile/delete',{id:source.id});await load();}catch(e){msg.textContent=e.message;}});\n function toggle(){detail.hidden=!detail.hidden;title.setAttribute('aria-expanded',String(!detail.hidden));}\n title.onclick=toggle;title.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggle();}};\n const traffic=element('div',undefined,card);traffic.className='traffic';traffic.tabIndex=0;traffic.setAttribute('role','button');traffic.title='点击通过手机重新拉取并上传';\n const track=element('div',undefined,traffic);track.className='track';const fill=element('div',undefined,track);fill.className='fill';\n const bottom=element('div',undefined,traffic);bottom.className='traffic-bottom';\n const left=element('span',undefined,bottom);left.className='usage';const used=element('span','尚未取得流量',left);const pct=element('span','—',left);pct.className='percent';\n const expiry=element('span','到期时间：未提供',bottom);\n const info=element('p','',card);info.className='hint';\n const msg=element('p','',card);msg.className='status';\n function paint(data){const t=data.traffic;if(t&&t.total>0&&t.used!==null){const percent=Math.min(100,Math.max(0,t.used/t.total*100));fill.style.width=percent.toFixed(1)+'%';pct.textContent=percent.toFixed(1)+'%';used.textContent=bytes(t.used)+' / '+bytes(t.total);expiry.textContent='到期时间：'+(t.expire?new Date(t.expire*1000).toLocaleString():'上游未提供明确时间');}else{fill.style.width='0';pct.textContent='—';used.textContent='上游未提供可读取的完整流量信息';expiry.textContent='到期时间：未提供';}info.textContent=data.uploadedAt?'CF快照：'+data.nodeCount+' 个节点 · 更新于 '+new Date(data.uploadedAt).toLocaleString():'尚未上传快照，点击卡片拉取；失败可导入文件';if(data.trafficUpdatedAt)info.textContent+=' · 流量时间 '+new Date(data.trafficUpdatedAt).toLocaleString()+(data.trafficCarriedForward?'（沿用旧值）':'');}\n paint(source);\n async function refreshSource(){if(busy)return;busy=true;traffic.setAttribute('aria-busy','true');msg.textContent='正在通过手机网络拉取并上传…';try{const d=await localFetch(source);msg.textContent=d.message;paint(d);}catch(e){msg.textContent=e.message;}finally{busy=false;traffic.setAttribute('aria-busy','false');}}\n traffic.onclick=refreshSource;traffic.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();refreshSource();}};\n const included=element('p',source.trafficIncluded?'流量数据：可计入汇总':'流量数据不完整：尚不能计入汇总',card);included.className='hint';\n const manual=element('details',undefined,detail);element('summary','导入订阅文件 / 粘贴内容',manual);\n const file=element('input',undefined,manual);file.type='file';file.accept='.txt,.yaml,.yml,.json,.conf,text/plain,application/json';\n const content=element('textarea',undefined,manual);content.placeholder='YAML / JSON / Base64 / 分享链接';content.style.height='110px';\n file.onchange=async()=>{try{if(file.files[0]){if(file.files[0].size>8000000)throw new Error('文件过大');content.value=await file.files[0].text();}}catch(e){msg.textContent=e.message;}};\n const userinfo=element('input',undefined,manual);userinfo.placeholder='可选：subscription-userinfo 响应头值';\n button('仅保存流量信息',manual,async function(){this.disabled=true;try{const d=await api('/api/mobile/traffic',{id:source.id,userinfo:userinfo.value});statusEl.textContent=d.message;await load();}catch(e){msg.textContent=e.message;}finally{this.disabled=false;}});\n\n button('上传内容',manual,async function(){this.disabled=true;try{const d=await upload(source,content.value,userinfo.value,'manual');paint(d);msg.textContent=d.message;}catch(e){msg.textContent=e.message;}finally{this.disabled=false;}});\n}\nasync function load(){const d=await api('/api/mobile/list');selected.clear();updateSelection();const box=document.getElementById('list');box.replaceChildren();for(const s of d.sources)sourceCard(s,box);if(!d.sources.length)element('p','暂无手机订阅，请先添加。',box);return d.sources;}\ndocument.getElementById('addForm').onsubmit=async function(e){e.preventDefault();const b=this.querySelector('button');b.disabled=true;try{const d=await api('/api/mobile/add',{url:document.getElementById('url').value,prefix:document.getElementById('prefix').value});this.reset();statusEl.textContent=d.message;await load();}catch(e){statusEl.textContent=e.message;}finally{b.disabled=false;}};\ndocument.getElementById('refresh').onclick=()=>load().catch(e=>statusEl.textContent=e.message);\ndocument.getElementById('deleteSelected').onclick=async()=>{if(!selected.size)return;if(!confirm('删除所选 '+selected.size+' 个手机来源？'))return;const ids=[...selected];try{for(const id of ids)await api('/api/mobile/delete',{id});await load();}catch(e){statusEl.textContent=e.message;}};\nasync function updateAll(){if(busy)return;busy=true;statusEl.textContent='正在通过手机更新全部来源…';try{const sources=(await api('/api/mobile/list')).sources;let ok=0,failed=0;const errors=[];for(const source of sources){try{await localFetch(source);ok++;}catch(e){failed++;errors.push(sourceLabel(source)+'：'+e.message);}}statusEl.textContent='成功 '+ok+'，失败 '+failed+'；失败来源保留旧快照。'+String.fromCharCode(10)+errors.join(String.fromCharCode(10));await load();}catch(e){statusEl.textContent=e.message;}finally{busy=false;}}\ndocument.getElementById('updateAll').onclick=updateAll;\nload().catch(e=>statusEl.textContent=e.message);\n\napi('/api/mobile/summary').then(d=>{const el=document.getElementById('aggregateReport');if(!d.report){el.textContent='尚无汇总记录，请更新CF聚合订阅后刷新本页。';return;}const r=d.report;el.textContent='最近聚合：'+new Date(r.checkedAt).toLocaleString()+'；手机流量计入 '+r.mobileKnown+'/'+r.mobileCount+' 来源'+String.fromCharCode(10)+r.mobile.map(m=>m.label+'：'+m.reason).join(String.fromCharCode(10));}).catch(()=>{});\n</script></body></html>";}
-// Validates an edit before performing any write. KV has no compare-and-swap:
-// the second list read below detects many stale edits, but not simultaneous writes.
-function prepareCfSourceEdit(nodes, body, origin) {
-  const fail = (message, status = 400) => ({ error: message, status });
-  if (!Number.isInteger(body.index) || body.index < 0 || body.index >= nodes.length || typeof body.value !== 'string' || nodes[body.index] !== body.value) {
-    return fail('列表已变化，本次未保存；请刷新后重试', 409);
-  }
-  const previous = nodes[body.index];
-  const entry = unpackEntry(previous);
-  const next = typeof body.url === 'string' ? body.url.trim() : '';
-  if (!next || next.length > 8192 || /[\u0000-\u0020\u007f]/.test(next)) return fail('订阅地址无效或过长');
-  try {
-    if (!/^https?:\/\//i.test(next)) return fail('订阅地址必须以 http:// 或 https:// 开头');
-    const target = new URL(next);
-    if (!target.hostname || target.username || target.password) return fail('订阅地址无效，不支持URL内嵌用户名密码');
-    if (target.origin === origin && (target.pathname === SUB_PATH || target.pathname === LOCAL_PATH)) return fail('不能将自身聚合地址设为上游订阅');
-  } catch (_) { return fail('订阅地址格式错误'); }
-  let prefix = entry.prefix;
-  const filterMatch = typeof body.filterMatch === "string" ? body.filterMatch : String(entry.filterMatch || "");
-  const filterExclude = typeof body.filterExclude === "string" ? body.filterExclude : String(entry.filterExclude || "");
-  if (filterMatch.length > 256 || filterExclude.length > 256) return fail("正则筛选最多256字符");
-  try { if (filterMatch) new RegExp(filterMatch); if (filterExclude) new RegExp(filterExclude); } catch (_) { return fail("正则表达式无效"); }
-  if (Object.prototype.hasOwnProperty.call(body, 'prefix')) {
-    if (typeof body.prefix !== 'string') return fail('前缀必须是文本');
-    try { prefix = normalizePrefix(body.prefix); } catch (_) { return fail('前缀无效：最多100字符且不能包含控制字符'); }
-  }
-  if (nodes.some((stored, i) => {
-    if (i === body.index) return false;
-    const other = unpackEntry(stored);
-    return other.value === next && other.prefix === prefix;
-  })) return fail('相同订阅地址和前缀已存在，本次未保存', 409);
-  // Preserve all known and future per-source fields. Always keep a valid envelope.
-  const replacement = next === entry.value && prefix === entry.prefix ? previous : JSON.stringify({
-    ...entry, kind: 'mihomo-prefixed-entry-v1', value: next, prefix, filterMatch, filterExclude
-  });
-  const changed = replacement !== previous;
-  const updated = nodes.slice();
-  updated[body.index] = replacement;
-  return { nodes: updated, stored: replacement, changed, addressChanged: next !== entry.value, prefix };
-}
+// Kotlin application code; YAML syntax is handled by the existing SnakeYAML dependency.
+private object SubscriptionReader {
+    data class Parsed(val format: String, val nodes: List<JSONObject>, val skipped: Int)
+    private val schemes = setOf("ss", "vmess", "vless", "trojan", "tuic", "anytls", "hysteria2", "hy2", "mieru", "socks5", "socks")
+    private val schemeLine = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*://""")
+    private val b64chars = Regex("""[A-Za-z0-9+/_-]+={0,2}""")
+    private fun un64(raw: String): String {
+        val compact = raw.filterNot { it.isWhitespace() }
+        require(compact.matches(b64chars))
+        val bytes = android.util.Base64.decode(compact.replace('-', '+').replace('_', '/'), android.util.Base64.DEFAULT)
+        return Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString().trim().removePrefix("\uFEFF").trim()
+    }
+    private fun unescape(s: String) = java.net.URLDecoder.decode(s.replace("+", "%2B"), "UTF-8")
+    private fun flag(s: String): Boolean = when (s.trim().lowercase()) {
+        "true", "yes", "on", "1" -> true
+        "false", "no", "off", "0" -> false
+        else -> error("无效布尔值")
+    }
+    private fun params(s: String): Map<String, String> {
+        val out = linkedMapOf<String, String>()
+        for (pair in s.split('&')) {
+            if (pair.isBlank()) continue
+            val key = unescape(pair.substringBefore('='))
+            val value = unescape(pair.substringAfter('=', ""))
+            out[key] = if (key == "alpn" && out.containsKey(key)) out[key].orEmpty() + "," + value else value
+        }
+        return out
+    }
+    private fun Map<String, String>.firstValue(vararg keys: String): String? =
+        keys.firstNotNullOfOrNull { key -> this[key]?.takeIf { it.isNotBlank() } }
 
+    private fun transport(n: JSONObject, q: Map<String, String>) {
+        val protocol = n.getString("type")
+        val sec = q["security"].orEmpty().lowercase()
+        if (protocol in setOf("vmess", "vless") && (sec in setOf("tls", "reality") || q["tls"]?.lowercase() in listOf("tls", "true", "1"))) n.put("tls", true)
+        q.firstValue("sni", "servername", "peer")?.let { n.put(if (protocol in setOf("vmess", "vless")) "servername" else "sni", it) }
+        q.firstValue("fp", "client-fingerprint")?.let { n.put("client-fingerprint", it) }
+        q.firstValue("skip-cert-verify", "skipCertVerify", "skip_cert_verify", "allowInsecure", "allow_insecure", "insecure")?.let { n.put("skip-cert-verify", flag(it)) }
+        q.firstValue("alpn")?.let { n.put("alpn", JSONArray(it.split(',').map { token -> token.trim() }.filter { token -> token.isNotEmpty() })) }
+        if (protocol !in setOf("vless", "vmess", "trojan")) return
+        if (protocol == "vless") {
+            q["flow"]?.let { n.put("flow", it) }
+            q["encryption"]?.let { n.put("encryption", it) }
+        }
+        if (sec == "reality" || q.containsKey("pbk")) {
+            val key = q.firstValue("pbk", "public-key") ?: error("缺少Reality公钥")
+            val opts = JSONObject().put("public-key", key)
+            q.firstValue("sid", "short-id")?.let { opts.put("short-id", it) }
+            n.put("tls", true).put("reality-opts", opts)
+            if (!n.has("client-fingerprint")) n.put("client-fingerprint", "chrome")
+        }
+        val network = q.firstValue("type", "network", "net")?.lowercase() ?: "tcp"
+        val path = q.firstValue("path") ?: "/"
+        val host = q.firstValue("host")
+        if (network != "tcp") n.put("network", network)
+        when (network) {
+            "tcp" -> require(q["headerType"].isNullOrBlank() || q["headerType"] == "none")
+            "ws" -> {
+                val opts = JSONObject().put("path", path)
+                if (host != null) opts.put("headers", JSONObject().put("Host", host))
+                q["ed"]?.toIntOrNull()?.let { opts.put("max-early-data", it) }
+                q.firstValue("eh")?.let { opts.put("early-data-header-name", it) }
+                n.put("ws-opts", opts)
+            }
+            "grpc" -> n.put("grpc-opts", JSONObject().put("grpc-service-name", q.firstValue("serviceName", "service-name", "path").orEmpty()))
+            "h2", "http" -> {
+                val opts = JSONObject()
+                if (network == "h2") {
+                    opts.put("path", path)
+                    if (host != null) opts.put("host", JSONArray(host.split(',')))
+                } else {
+                    opts.put("path", JSONArray().put(path))
+                    if (host != null) opts.put("headers", JSONObject().put("Host", JSONArray(host.split(','))))
+                }
+                n.put("$network-opts", opts)
+            }
+            "httpupgrade" -> {
+                val opts = JSONObject().put("path", path).put("v2ray-http-upgrade", true)
+                if (host != null) opts.put("headers", JSONObject().put("Host", host))
+                n.put("network", "ws").put("ws-opts", opts)
+            }
+            else -> error("暂不支持的传输方式")
+        }
+    }
+
+    private fun vmess(raw: String): JSONObject {
+        val d = JSONObject(un64(unescape(raw)))
+        val n = JSONObject().put("type", "vmess").put("name", d.optString("ps"))
+            .put("server", d.getString("add")).put("port", d.getInt("port"))
+            .put("uuid", d.getString("id")).put("alterId", d.optInt("aid", 0))
+            .put("cipher", d.optString("scy").ifBlank { "auto" }).put("udp", true)
+        val q = mutableMapOf<String, String>()
+        for (key in d.keys().asSequence()) if (!d.isNull(key)) q[key] = d.optString(key)
+        q["type"] = d.optString("net").ifBlank { "tcp" }
+        d.optJSONArray("alpn")?.let { array -> q["alpn"] = (0 until array.length()).joinToString(",") { array.optString(it) } }
+        transport(n, q)
+        return n
+    }
+
+    private fun parseLink(line: String): JSONObject {
+        val scheme = line.substringBefore("://").lowercase()
+        require(scheme in schemes)
+        val body = line.substringAfter("://")
+        val label = unescape(body.substringAfter('#', ""))
+        val plain = body.substringBefore('#')
+        val q = params(plain.substringAfter('?', ""))
+        var authority = plain.substringBefore('?')
+        if (scheme == "vmess" && '@' !in authority) {
+            val n = vmess(authority)
+            if (label.isNotBlank()) n.put("name", label)
+            return n
+        }
+        if (scheme == "ss" && '@' !in authority) authority = un64(unescape(authority))
+        val serverPort = authority.substringAfterLast('@').substringBefore('/')
+        val endpoint = URI("proxy://$serverPort")
+        val server = endpoint.host?.removeSurrounding("[", "]") ?: error("无效地址")
+        val port = if (endpoint.port == -1 && scheme !in setOf("ss", "mieru", "socks", "socks5")) 443 else endpoint.port
+        val type = when (scheme) { "hy2" -> "hysteria2"; "socks" -> "socks5"; else -> scheme }
+        val n = JSONObject().put("name", label).put("type", type).put("server", server).put("port", port).put("udp", true)
+        val auth = authority.substringBeforeLast('@', "")
+        val user = unescape(auth.substringBefore(':'))
+        val pass = unescape(auth.substringAfter(':', ""))
+        when (type) {
+            "ss" -> {
+                var value = unescape(auth)
+                if (':' !in value) value = un64(value)
+                require(':' in value)
+                n.put("cipher", value.substringBefore(':')).put("password", value.substringAfter(':'))
+                q.firstValue("plugin")?.let { plugin ->
+                    val parts = plugin.split(';')
+                    val kind = parts.first()
+                    val opts = JSONObject()
+                    for (piece in parts.drop(1)) {
+                        if (piece.isEmpty()) continue
+                        val key = piece.substringBefore('=')
+                        val mapped = when (key) { "obfs" -> "mode"; "obfs-host" -> "host"; else -> key }
+                        if ('=' in piece) opts.put(mapped, piece.substringAfter('=')) else opts.put(mapped, true)
+                    }
+                    val name = when (kind) { "simple-obfs", "obfs-local", "obfs" -> "obfs"; "v2ray-plugin" -> kind; else -> error("未知SS插件") }
+                    n.put("plugin", name).put("plugin-opts", opts)
+                }
+                return n
+            }
+            "vless", "vmess" -> {
+                n.put("uuid", user)
+                if (type == "vmess") n.put("alterId", q["aid"]?.toIntOrNull() ?: 0).put("cipher", q["scy"] ?: "auto")
+            }
+            "trojan", "anytls", "hysteria2" -> {
+                n.put("password", unescape(auth))
+                if (type == "hysteria2") {
+                    q.firstValue("obfs")?.takeUnless { it == "none" }?.let { n.put("obfs", it) }
+                    q.firstValue("obfs-password", "obfsParam")?.let { n.put("obfs-password", it) }
+                    q.firstValue("mport", "ports")?.let { n.put("ports", it) }
+                    for (key in listOf("up", "down")) q.firstValue(key)?.let { n.put(key, it) }
+                }
+            }
+            "tuic", "mieru", "socks5" -> {
+                val userKey = if (type == "tuic") "uuid" else "username"
+                if (auth.isNotBlank()) n.put(userKey, user).put("password", pass)
+                if (type == "mieru") n.put("transport", (q["transport"] ?: "TCP").uppercase())
+                if (type == "tuic") {
+                    q.firstValue("congestion_control", "congestion-controller", "congestion_controller")?.let { n.put("congestion-controller", it) }
+                    q.firstValue("udp_relay_mode", "udp-relay-mode")?.let { n.put("udp-relay-mode", it) }
+                    for (key in listOf("disable-sni", "reduce-rtt", "fast-open")) q.firstValue(key, key.replace('-', '_'))?.let { n.put(key, flag(it)) }
+                }
+            }
+        }
+        transport(n, q)
+        return n
+    }
+
+    private fun valid(node: JSONObject): Boolean {
+        fun present(key: String) = !node.isNull(key) && node.optString(key).isNotBlank()
+        if (!present("server") || !present("type") || node.optInt("port") !in 1..65535) return false
+        return when (node.optString("type").lowercase()) {
+            "ss" -> present("cipher") && present("password")
+            "vless", "vmess" -> present("uuid")
+            "anytls", "trojan", "hysteria2" -> present("password")
+            "tuic" -> present("token") || (present("uuid") && present("password"))
+            "mieru" -> present("username") && present("password")
+            else -> true
+        }
+    }
+
+    private fun yamlEntries(text: String): List<*> {
+        val opts = org.yaml.snakeyaml.LoaderOptions().apply {
+            setAllowDuplicateKeys(false)
+            setMaxAliasesForCollections(30)
+            setNestingDepthLimit(48)
+            setCodePointLimit(2_000_000)
+        }
+        val dump = org.yaml.snakeyaml.DumperOptions()
+        val yaml = org.yaml.snakeyaml.Yaml(org.yaml.snakeyaml.constructor.SafeConstructor(opts),
+            org.yaml.snakeyaml.representer.Representer(dump), dump, opts)
+        val root = yaml.load<Any?>(text)
+        val items = if (root is Map<*, *>) root["proxies"] ?: (if (root.containsKey("type")) listOf(root) else null) else root
+        return items as? List<*> ?: error("没有节点列表")
+    }
+
+    private class YamlJson {
+        var budget = 100000
+        fun convert(v: Any?, depth: Int = 0): Any {
+            budget -= 1
+            require(depth <= 40 && budget >= 0)
+            return when (v) {
+                null -> JSONObject.NULL
+                is Map<*, *> -> JSONObject().also { out ->
+                    for ((key, value) in v) {
+                        require(key is String)
+                        out.put(key, convert(value, depth + 1))
+                    }
+                }
+                is List<*> -> JSONArray().also { out -> for (item in v) out.put(convert(item, depth + 1)) }
+                is Number, is String, is Boolean -> requireNotNull(v)
+                else -> error("不支持的YAML值")
+            }
+        }
+    }
+
+    fun parse(input: String, level: Int = 0): Parsed {
+        require(level <= 2 && input.length <= 2_000_000)
+        val text = input.trim().removePrefix("\uFEFF").trim()
+        require(text.isNotEmpty() && !text.startsWith('<'))
+        val nodes = mutableListOf<JSONObject>()
+        val seen = hashSetOf<String>()
+        var skipped = 0
+        fun collect(node: JSONObject) {
+            require(valid(node))
+            node.put("port", node.getInt("port"))
+            if (node.isNull("name") || node.optString("name").isBlank()) node.put("name", node.getString("type") + "-" + node.getString("server"))
+            val encoded = requireNotNull(node.toString())
+            if (seen.add(encoded)) nodes.add(node)
+        }
+        val format: String
+        val compact = text.filterNot { it.isWhitespace() }
+        if (level < 2 && compact.isNotBlank() && compact.matches(b64chars)) {
+            val inner = parse(un64(compact), level + 1)
+            return inner.copy(format = "Base64 / " + inner.format)
+        }
+        val links = text.lineSequence().map { it.trim() }.filter { schemeLine.containsMatchIn(it) }.toList()
+        if (links.isNotEmpty() && !Regex("""(?m)^\s*proxies\s*:""").containsMatchIn(text) && !text.startsWith('{') && !text.startsWith('[')) {
+            format = "分享链接"
+            for (link in links) try { collect(parseLink(link)) } catch (_: Exception) { skipped++ }
+        } else {
+            val jsonItems = try {
+                when (text.first()) {
+                    '{' -> JSONObject(text).let { it.optJSONArray("proxies") ?: if (it.has("type")) JSONArray().put(it) else null }
+                    '[' -> JSONArray(text)
+                    else -> null
+                }
+            } catch (_: Exception) { null }
+            if (jsonItems != null) {
+                format = "JSON"
+                for (i in 0 until jsonItems.length()) try { collect(jsonItems.getJSONObject(i)) } catch (_: Exception) { skipped++ }
+            } else {
+                format = "YAML"
+                val converter = YamlJson()
+                for (item in yamlEntries(text)) {
+                    try { collect(converter.convert(item) as JSONObject) } catch (_: Exception) { skipped++ }
+                }
+            }
+        }
+        return Parsed(format, nodes, skipped)
+    }
+}
