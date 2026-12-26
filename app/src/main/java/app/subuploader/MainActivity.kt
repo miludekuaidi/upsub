@@ -891,8 +891,8 @@ class MainActivity : ComponentActivity() {
                 Card(modifier = Modifier.weight(1f), colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
                     Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("订阅", color = Color(0xFFB4BDCA))
-                        Text("${sources.size}", style = MaterialTheme.typography.headlineMedium)
-                        Text("当前列表总数", style = MaterialTheme.typography.bodySmall, color = Color(0xFFB4BDCA))
+                        Text("${sources.count { it.enabled }} / ${sources.size}", style = MaterialTheme.typography.headlineMedium)
+                        Text("已启用 / 当前列表总数", style = MaterialTheme.typography.bodySmall, color = Color(0xFFB4BDCA))
                     }
                 }
                 Card(modifier = Modifier.weight(1f), colors = CardDefaults.cardColors(containerColor = Color(0xFF172235))) {
