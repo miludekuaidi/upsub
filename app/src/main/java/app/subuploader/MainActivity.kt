@@ -62,6 +62,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.statusBarColor = AndroidColor.rgb(11, 18, 32)
         window.navigationBarColor = AndroidColor.rgb(11, 18, 32)
+        MobileSubscriptionUpdateWorker.schedule(applicationContext)
         setContent { SubscriptionUploaderApp() }
     }
 
