@@ -97,15 +97,30 @@ class MainActivity : ComponentActivity() {
             .putString("base", server).putString("username", user).remove("token").commit()) { "登录成功，但无法保存凭据" }
     }
 
-    private fun readCredentials(): JSONObject? = try {
+    private fun readCredentials(): JSONObject? {
         val saved = prefs.getString("credentials-v1", null)
-        if (saved == null) null else {
-            val iv = prefs.getString("credentials-iv-v1", null) ?: error("Missing IV")
-            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, secureKey(), javax.crypto.spec.GCMParameterSpec(128, android.util.Base64.decode(iv, android.util.Base64.DEFAULT)))
-            JSONObject(String(cipher.doFinal(android.util.Base64.decode(saved, android.util.Base64.DEFAULT)), Charsets.UTF_8))
+        if (saved != null) {
+            try {
+                val iv = prefs.getString("credentials-iv-v1", null) ?: throw IllegalStateException("缺少凭据加密信息")
+                val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(javax.crypto.Cipher.DECRYPT_MODE, secureKey(), javax.crypto.spec.GCMParameterSpec(128, android.util.Base64.decode(iv, android.util.Base64.DEFAULT)))
+                return JSONObject(String(cipher.doFinal(android.util.Base64.decode(saved, android.util.Base64.DEFAULT)), Charsets.UTF_8))
+            } catch (_: Exception) {
+                // Keep the encrypted value and legacy server/user fields for recovery.
+                return null
+            }
         }
-    } catch (_: Exception) { null }
+        val oldToken = prefs.getString("token", null)
+        if (!oldToken.isNullOrBlank()) {
+            return JSONObject().put("base", prefs.getString("base", "").orEmpty())
+                .put("user", prefs.getString("username", "").orEmpty())
+                .put("password", "").put("token", oldToken)
+        }
+        return null
+    }
+
+    private fun hasSavedLogin(): Boolean =
+        prefs.contains("credentials-v1") || !prefs.getString("token", null).isNullOrBlank()
 
     private fun openSession(server: String, user: String, pass: String): String {
         val connection = URL(server + "/login").openConnection() as HttpURLConnection
@@ -448,9 +463,9 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun SubscriptionUploaderApp() {
-        var base by remember { mutableStateOf(prefs.getString("base", "") ?: "") }
-        var username by remember { mutableStateOf(prefs.getString("username", "") ?: "") }
         val savedCredentials = remember { readCredentials() }
+        var base by remember { mutableStateOf(savedCredentials?.optString("base")?.takeIf { it.isNotBlank() } ?: (prefs.getString("base", "") ?: "")) }
+        var username by remember { mutableStateOf(savedCredentials?.optString("user")?.takeIf { it.isNotBlank() } ?: (prefs.getString("username", "") ?: "")) }
         var password by remember { mutableStateOf(savedCredentials?.optString("password", "") ?: "") }
         var passwordVisible by remember { mutableStateOf(false) }
         var token by remember { mutableStateOf(savedCredentials?.optString("token", "") ?: prefs.getString("token", "") ?: "") }
@@ -524,7 +539,7 @@ class MainActivity : ComponentActivity() {
         }
 
         LaunchedEffect(Unit) {
-            if (!autoRestored && base.isNotBlank() && token.isNotBlank()) {
+            if (!autoRestored && hasSavedLogin() && base.isNotBlank()) {
                 autoRestored = true
                 activeBase = base
                 activeToken = token
@@ -535,7 +550,7 @@ class MainActivity : ComponentActivity() {
                         val cfData = readCfSources()
                         runOnUiThread { mobileCache = mobileData; cfCache = cfData; sources = mobileData; message = "已自动恢复登录，已缓存手机和CF列表"; loading = false }
                     } catch (e: Exception) {
-                        if (e.message?.contains("HTTP 401") == true && password.isNotBlank()) {
+                        if ((e.message?.contains("HTTP 401") == true || token.isBlank()) && password.isNotBlank()) {
                             try {
                                 val server = normalizedBase(base)
                                 val cookie = openSession(server, username, password)
@@ -545,7 +560,7 @@ class MainActivity : ComponentActivity() {
                                 val cfData = readCfSources()
                                 runOnUiThread { base = server; token = cookie; mobileCache = mobileData; cfCache = cfData; sources = mobileData; message = "已自动续期登录，已缓存手机和CF列表"; loading = false }
                             } catch (_: Exception) {
-                                runOnUiThread { configVisible = true; message = "自动续期失败，请检查登录信息"; loading = false }
+                                runOnUiThread { configVisible = false; message = "登录凭据已保留；自动恢复失败，请检查网络或在登录配置中重新输入密码"; loading = false }
                             }
                         } else {
                             runOnUiThread { message = "暂时无法读取来源，未清除保存的登录状态"; loading = false }
