@@ -112,7 +112,9 @@ private class MobileBackgroundClient(context: Context) : ContextWrapper(context)
             val key = cfCacheKey("auto-mobile:" + source.id + ":" + source.url)
             val last = maxOf(source.uploadedAt, prefs.getLong(key, 0L))
             val now = System.currentTimeMillis()
-            if (last > 0L && now >= last && now - last < TimeUnit.HOURS.toMillis(24)) continue
+            val refreshAfterHours = prefs.getLong("mobile-auto-refresh-hours", 24L).coerceIn(1L, 720L)
+            val refreshAfterMs = TimeUnit.HOURS.toMillis(refreshAfterHours)
+            if (last > 0L && now >= last && now - last < refreshAfterMs) continue
             try {
                 uploadMobileBest(source, uas)
                 prefs.edit().putLong(key, System.currentTimeMillis()).apply()
