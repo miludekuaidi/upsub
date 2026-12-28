@@ -249,6 +249,14 @@ class MainActivity : ComponentActivity() {
             "粘贴导入：" + parsed.format + "，有效 " + parsed.nodes.size + "，跳过 " + parsed.skipped)
     }
 
+    private fun refreshExpiredMobileSources(sources: List<Source>): List<Source> {
+        val now = System.currentTimeMillis()
+        val threshold = java.util.concurrent.TimeUnit.HOURS.toMillis(24)
+        val due = sources.filter { source -> source.enabled && !source.inline && source.url.isNotBlank() && (source.uploadedAt <= 0L || now < source.uploadedAt || now - source.uploadedAt > threshold) }
+        for (source in due) runCatching { uploadMobileBest(source, prefs.getString("uas", "mihomo").orEmpty().lines()) }
+        return if (due.isEmpty()) sources else runCatching { readMobileSources() }.getOrDefault(sources)
+    }
+
     private fun addMobile(url: String, prefix: String) { api("/api/mobile/add", JSONObject().put("url", url).put("prefix", prefix)) }
     private fun addCf(url: String, prefix: String) { api("/api/add", JSONObject().put("link", url).put("prefix", prefix)) }
     private val updateLogs = mutableStateListOf<String>()
@@ -546,7 +554,7 @@ class MainActivity : ComponentActivity() {
                 loading = true
                 executor.execute {
                     try {
-                        val mobileData = readMobileSources()
+                        val mobileData = refreshExpiredMobileSources(readMobileSources())
                         val cfData = readCfSources()
                         runOnUiThread { mobileCache = mobileData; cfCache = cfData; sources = mobileData; message = "已自动恢复登录，已缓存手机和CF列表"; loading = false }
                     } catch (e: Exception) {
@@ -556,7 +564,7 @@ class MainActivity : ComponentActivity() {
                                 val cookie = openSession(server, username, password)
                                 writeCredentials(server, username, password, cookie)
                                 activeBase = server; activeToken = cookie
-                                val mobileData = readMobileSources()
+                                val mobileData = refreshExpiredMobileSources(readMobileSources())
                                 val cfData = readCfSources()
                                 runOnUiThread { base = server; token = cookie; mobileCache = mobileData; cfCache = cfData; sources = mobileData; message = "已自动续期登录，已缓存手机和CF列表"; loading = false }
                             } catch (_: Exception) {
