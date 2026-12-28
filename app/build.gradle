@@ -1,68 +1,37 @@
 plugins {
-    id 'com.android.application'
-    id 'org.jetbrains.kotlin.android' version '2.0.21'
-    id 'org.jetbrains.kotlin.plugin.compose' version '2.0.21'
+ id 'com.android.application'
+ id 'org.jetbrains.kotlin.android' version '2.0.21'
+ id 'org.jetbrains.kotlin.plugin.compose' version '2.0.21'
 }
-
 android {
-    namespace 'app.subuploader'
-    compileSdk 35
-
-    defaultConfig {
-        applicationId 'app.subuploader'
-        minSdk 26
-        targetSdk 35
-        versionCode 1
-        versionName project.findProperty('versionName') ?: '1.0.0'
-        ndk {
-            abiFilters 'arm64-v8a'
-        }
-    }
-
-    signingConfigs {
-        release {
-            def storeFilePath = System.getenv('ANDROID_KEYSTORE_PATH')
-            if (!storeFilePath) throw new GradleException('ANDROID_KEYSTORE_PATH is required for a signed release build')
-            storeFile file(storeFilePath)
-            storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
-            keyAlias System.getenv('ANDROID_KEY_ALIAS')
-            // The bootstrap workflow creates the default PKCS12 keystore.
-            // PKCS12 uses the store password for the private key password.
-            keyPassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
-        }
-    }
-
-    buildTypes {
-        release {
-            signingConfig signingConfigs.release
-            minifyEnabled false
-        }
-    }
-
-    buildFeatures {
-        compose true
-    }
-
-    compileOptions {
-        sourceCompatibility JavaVersion.VERSION_17
-        targetCompatibility JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = '17'
-    }
+ namespace 'app.subuploader'
+ compileSdk 35
+ defaultConfig { applicationId 'app.subuploader'; minSdk 26; targetSdk 35; versionCode 1; versionName project.findProperty('versionName') ?: '1.0.0'; ndk { abiFilters 'arm64-v8a' } }
+ signingConfigs {
+  release {
+   def storeFilePath = System.getenv('ANDROID_KEYSTORE_PATH')
+   if (!storeFilePath) throw new GradleException('ANDROID_KEYSTORE_PATH is required for a signed release build')
+   storeFile file(storeFilePath)
+   storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
+   keyAlias System.getenv('ANDROID_KEY_ALIAS')
+   // The bootstrap workflow creates the default PKCS12 keystore.
+   // PKCS12 uses the store password for the private key password.
+   keyPassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
+  }
+ }
+ buildTypes { release { signingConfig signingConfigs.release; minifyEnabled false } }
+ buildFeatures { compose true }
+ compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+ kotlinOptions { jvmTarget = '17' }
 }
-
 dependencies {
-    implementation 'org.yaml:snakeyaml:2.3'
-    // Keep the existing WorkManager version; add Kotlin periodic-work builder APIs.
-    implementation 'androidx.work:work-runtime-ktx:2.10.0'
-    implementation platform('androidx.compose:compose-bom:2024.12.01')
-    implementation 'androidx.activity:activity-compose:1.10.0'
-    implementation 'androidx.compose.ui:ui'
-    implementation 'androidx.compose.ui:ui-tooling-preview'
-    implementation 'androidx.compose.material3:material3'
-    implementation 'androidx.compose.material:material-icons-extended'
-    implementation 'androidx.lifecycle:lifecycle-runtime-compose:2.8.7'
-    debugImplementation 'androidx.compose.ui:ui-tooling'
+ implementation 'org.yaml:snakeyaml:2.3'
+ implementation platform('androidx.compose:compose-bom:2024.12.01')
+ implementation 'androidx.activity:activity-compose:1.10.0'
+ implementation 'androidx.compose.ui:ui'
+ implementation 'androidx.compose.ui:ui-tooling-preview'
+ implementation 'androidx.compose.material3:material3'
+ implementation 'androidx.compose.material:material-icons-extended'
+ implementation 'androidx.lifecycle:lifecycle-runtime-compose:2.8.7'
+ debugImplementation 'androidx.compose.ui:ui-tooling'
 }
