@@ -12,6 +12,16 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.zIndex
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Refresh
@@ -246,6 +256,15 @@ class MainActivity : ComponentActivity() {
         check(response.optBoolean("ok")) { "导入未确认，请刷新列表核对" }
         recordUpdate(Source("import", "", prefix, parsed.nodes.size, 0L, null),
             "粘贴导入：" + parsed.format + "，有效 " + parsed.nodes.size + "，跳过 " + parsed.skipped)
+    }
+
+    private fun sourceOrderId(source: Source): String =
+        if (source.isCf) "cf:" + source.url + "\u0000" + source.prefix else "mobile:" + source.id
+
+    private fun orderStorageKey(base: String, username: String, mode: String): String {
+        val identity = base.trimEnd('/') + "\u0000" + username + "\u0000" + mode
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
+        return "card-order-v1:" + hash.joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
     }
 
     private fun refreshExpiredMobileSources(sources: List<Source>): List<Source> {
@@ -492,6 +511,91 @@ class MainActivity : ComponentActivity() {
         var configVisible by remember { mutableStateOf(token.isBlank()) }
         var autoRestored by remember { mutableStateOf(false) }
 
+        val listState = rememberLazyListState()
+        val haptic = LocalHapticFeedback.current
+        val orderKey = orderStorageKey(base, username, mode)
+        var cardOrder by remember(orderKey, sources) { mutableStateOf(emptyList<String>()) }
+        var draggedId by remember(orderKey) { mutableStateOf<String?>(null) }
+        var dragStartTop by remember(orderKey) { mutableStateOf(0f) }
+        var dragDistance by remember(orderKey) { mutableStateOf(0f) }
+        var dragCenter by remember(orderKey) { mutableStateOf(0f) }
+        val rank = cardOrder.withIndex().associate { it.value to it.index }
+        val orderedSources = sources.sortedBy { rank[sourceOrderId(it)] ?: Int.MAX_VALUE }
+        val visibleSources = orderedSources.filter { searchText.isBlank() || it.prefix.contains(searchText, true) }
+        val currentOrdered by rememberUpdatedState(orderedSources)
+        val currentVisible by rememberUpdatedState(visibleSources)
+        val allowReorder by rememberUpdatedState(!loading && !addSaving)
+
+        fun persistCardOrder() {
+            val initial = sources.toList()
+            val byId = initial.associateBy { sourceOrderId(it) }
+            val desired = cardOrder.mapNotNull { byId[it] }
+            if (desired.size != initial.size || desired == initial) return
+            val requestedMode = mode
+            val server = base
+            val cookie = token
+            val expected = JSONArray()
+            val order = JSONArray()
+            initial.forEach { expected.put(if (it.isCf) it.stored else it.id) }
+            desired.forEach { order.put(if (it.isCf) it.stored else it.id) }
+            loading = true
+            executor.execute {
+                try {
+                    activeBase = server; activeToken = cookie
+                    api("/api/reorder", JSONObject().put("kind", if (requestedMode == "CF订阅") "cf" else "mobile").put("expected", expected).put("order", order))
+                    runOnUiThread {
+                        if (requestedMode == "CF订阅") cfCache = desired else mobileCache = desired
+                        if (mode == requestedMode) sources = desired
+                        message = "排序已保存到CF，清除应用数据后重新登录仍可恢复"
+                        loading = false
+                    }
+                } catch (_: Exception) {
+                    runOnUiThread {
+                        cardOrder = emptyList()
+                        message = "云端排序保存失败，已恢复原顺序；请刷新列表后重试"
+                        loading = false
+                    }
+                }
+            }
+        }
+        fun moveDraggedCard() {
+            val id = draggedId ?: return
+            val target = listState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
+                item.key is String && item.key != id &&
+                    currentVisible.any { sourceOrderId(it) == item.key } &&
+                    dragCenter >= item.offset && dragCenter < item.offset + item.size
+            } ?: return
+            val ids = currentOrdered.map { sourceOrderId(it) }.toMutableList()
+            val from = ids.indexOf(id)
+            val to = ids.indexOf(target.key as? String ?: return)
+            if (from >= 0 && to >= 0 && from != to) {
+                ids.add(to, ids.removeAt(from))
+                cardOrder = ids
+            }
+        }
+        fun finishCardDrag() {
+            if (draggedId != null) persistCardOrder()
+            draggedId = null
+            dragDistance = 0f
+        }
+        LaunchedEffect(draggedId) {
+            while (isActive && draggedId != null) {
+                val layout = listState.layoutInfo
+                val edge = 100f
+                val speed = when {
+                    dragCenter < layout.viewportStartOffset + edge -> -18f
+                    dragCenter > layout.viewportEndOffset - edge -> 18f
+                    else -> 0f
+                }
+                if (speed != 0f) {
+                    val consumed = listState.scrollBy(speed)
+                    dragStartTop -= consumed
+                    moveDraggedCard()
+                }
+                delay(16)
+            }
+        }
+
         fun reload(refreshTraffic: Boolean = false) {
             if (loading || addSaving) return
             if (base.isBlank() || token.isBlank()) { message = "请先登录"; return }
@@ -693,7 +797,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             ) { padding ->
-                LazyColumn(Modifier.fillMaxSize().background(Color(0xFF0B1220)).padding(padding), contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 96.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                LazyColumn(Modifier.fillMaxSize().background(Color(0xFF0B1220)).padding(padding), state = listState, contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 96.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     item {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = { configVisible = !configVisible }, modifier = Modifier.fillMaxWidth()) { Text(if (configVisible) "收起登录配置" else "登录") }
@@ -743,7 +847,43 @@ class MainActivity : ComponentActivity() {
                     item { Text(message, color = Color(0xFF9BE7B3)) }
                     if(searchOpen) item { OutlinedTextField(searchText,{searchText=it},Modifier.fillMaxWidth(),label={Text("按前缀筛选")},singleLine=true) }
                     item { Button(enabled = !loading && !addSaving, onClick={addError=null;addOpen=true},modifier=Modifier.fillMaxWidth()){Text("添加订阅")} }
-                    items(sources.filter { searchText.isBlank() || it.prefix.contains(searchText, true) }, key = { it.id }) { source ->
+                    items(visibleSources, key = { sourceOrderId(it) }) { source ->
+                        val orderId = sourceOrderId(source)
+                        Box(Modifier.fillMaxWidth()
+                            .zIndex(if (draggedId == orderId) 1f else 0f)
+                            .graphicsLayer {
+                                if (draggedId == orderId) {
+                                    val itemTop = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == orderId }?.offset ?: 0
+                                    translationY = dragStartTop + dragDistance - itemTop
+                                    shadowElevation = 16.dp.toPx()
+                                }
+                            }
+                            .pointerInput(orderId, orderKey, listState) {
+                                detectDragGesturesAfterLongPress(
+                                    onDragStart = {
+                                        if (allowReorder) {
+                                            val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == orderId }
+                                            if (item != null) {
+                                                draggedId = orderId
+                                                dragStartTop = item.offset.toFloat()
+                                                dragDistance = 0f
+                                                dragCenter = item.offset + item.size / 2f
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            }
+                                        }
+                                    },
+                                    onDrag = { change, amount ->
+                                        if (draggedId == orderId && allowReorder) {
+                                            change.consume()
+                                            dragDistance += amount.y
+                                            dragCenter += amount.y
+                                            moveDraggedCard()
+                                        }
+                                    },
+                                    onDragEnd = { finishCardDrag() },
+                                    onDragCancel = { finishCardDrag() }
+                                )
+                            }) {
                         SourceCard(source, onUpload = {
                             if (source.inline) {
                                 message = "这是粘贴导入的静态快照，无需拉取；可在添加订阅中导入新内容"
@@ -799,6 +939,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         })
+                        }
                     }
                 }
             }
