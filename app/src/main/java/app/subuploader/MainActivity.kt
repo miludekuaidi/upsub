@@ -1292,6 +1292,24 @@ private object SubscriptionReader {
         }
     }
 
+    // Full canonical content is the fingerprint; no short-hash collision risk.
+    private fun contentFingerprint(node: JSONObject): String {
+        fun canonical(value: Any?): String = when (value) {
+            null, JSONObject.NULL -> "null"
+            is JSONObject -> value.keys().asSequence().toList().sorted().joinToString(",", "{", "}") { key ->
+                JSONObject.quote(key) + ":" + canonical(value.get(key))
+            }
+            is JSONArray -> (0 until value.length()).joinToString(",", "[", "]") { canonical(value.get(it)) }
+            is String -> JSONObject.quote(value)
+            else -> value.toString()
+        }
+        val content = JSONObject()
+        for (key in node.keys()) {
+            if (key != "name") content.put(key, if (key == "port") node.getInt(key) else node.get(key))
+        }
+        return canonical(content)
+    }
+
     fun parse(input: String, level: Int = 0): Parsed {
         require(level <= 2 && input.length <= 2_000_000)
         val text = input.trim().removePrefix("\uFEFF").trim()
@@ -1303,8 +1321,8 @@ private object SubscriptionReader {
             require(valid(node))
             node.put("port", node.getInt("port"))
             if (node.isNull("name") || node.optString("name").isBlank()) node.put("name", node.getString("type") + "-" + node.getString("server"))
-            val encoded = requireNotNull(node.toString())
-            if (seen.add(encoded)) nodes.add(node)
+            val fingerprint = contentFingerprint(node)
+            if (seen.add(fingerprint)) nodes.add(node)
         }
         val format: String
         val compact = text.filterNot { it.isWhitespace() }
